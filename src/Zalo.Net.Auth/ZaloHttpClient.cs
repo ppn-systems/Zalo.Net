@@ -147,6 +147,11 @@ public sealed class ZaloHttpClient : IDisposable
     /// <summary>
     /// Sends an HTTP request across ordered candidate gateway hosts with automatic failover.
     /// </summary>
+    /// <remarks>
+    /// A read (<c>GET</c>) moves on to the next host after any failure. Every other method is sent at most once: Zalo may
+    /// already have delivered the message even when the answer is an HTTP error or never arrives, so the next host is tried
+    /// only when no connection could be established. Any other outcome is returned or thrown to the caller.
+    /// </remarks>
     public async Task<HttpResponseMessage> RequestWithFailoverAsync(
         string serviceKey,
         string? primaryHost,
@@ -160,6 +165,7 @@ public sealed class ZaloHttpClient : IDisposable
         ArgumentNullException.ThrowIfNull(pathAndQuery);
 
         string[] candidates = ZaloConstants.Hosts.GetCandidates(serviceKey, primaryHost);
+        bool isRead = method == HttpMethod.Get;
         Exception? lastException = null;
 
         for (int i = 0; i < candidates.Length; i++)
@@ -173,7 +179,7 @@ public sealed class ZaloHttpClient : IDisposable
             {
                 using HttpContent? body = contentFactory?.Invoke();
                 HttpResponseMessage resp = await this.RequestAsync(fullUrl, method, body, extraHeaders, origin, ct).ConfigureAwait(false);
-                if (resp.IsSuccessStatusCode || resp.StatusCode == HttpStatusCode.Found || i == candidates.Length - 1)
+                if (!isRead || resp.IsSuccessStatusCode || resp.StatusCode == HttpStatusCode.Found || i == candidates.Length - 1)
                 {
                     return resp;
                 }
@@ -186,7 +192,7 @@ public sealed class ZaloHttpClient : IDisposable
             catch (Exception ex)
             {
                 lastException = ex;
-                if (i == candidates.Length - 1)
+                if (i == candidates.Length - 1 || (!isRead && !FailedBeforeSending(ex)))
                 {
                     throw;
                 }
@@ -195,6 +201,16 @@ public sealed class ZaloHttpClient : IDisposable
 
         throw lastException ?? new ZaloApiException($"All candidate hosts failed for service '{serviceKey}'.");
     }
+
+    // These errors are raised while the connection is being set up, so no byte of the request has left.
+    private static bool FailedBeforeSending(Exception exception)
+        => exception is HttpRequestException
+        {
+            HttpRequestError: HttpRequestError.NameResolutionError
+                or HttpRequestError.ConnectionError
+                or HttpRequestError.SecureConnectionError
+                or HttpRequestError.ProxyTunnelError
+        };
 
     /// <summary>
     /// Sends an HTTP request with default Zalo headers and manual redirect handling.
