@@ -14,11 +14,14 @@ on:
 permissions:
   contents: read
   packages: write
+  id-token: write
 
 jobs:
   publish:
     name: "Publish NuGet"
     runs-on: ubuntu-latest
+    # NuGet.org's trusted publishing policy names this workflow file and this environment.
+    environment: NUGET_API_KEY
 
     steps:
       - name: Checkout repository
@@ -77,13 +80,18 @@ jobs:
       # -----------------------------------------------------------------------
       # Push to NuGet.org
       # -----------------------------------------------------------------------
+      - name: Sign in to NuGet.org (trusted publishing)
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: phcnguyen
+
       - name: Push to NuGet.org
-        if: env.NUGET_API_KEY != ''
         env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
         run: |
           dotnet nuget push ./out/*.nupkg \
-            --api-key "${{ secrets.NUGET_API_KEY }}" \
+            --api-key "$NUGET_API_KEY" \
             --source https://api.nuget.org/v3/index.json \
             --skip-duplicate
 
