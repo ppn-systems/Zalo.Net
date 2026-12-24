@@ -357,6 +357,13 @@ public sealed class ZaloWebClient : IZaloClient
         return $"{baseUrl}{sep}zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&t={now}";
     }
 
+    /// <summary>
+    /// Gets or sets how long the server may send nothing before a listener started afterwards counts its connection as
+    /// lost and ends as disconnected; see <see cref="ZaloWsListener.SilenceTimeout"/>. <see cref="TimeSpan.Zero"/>
+    /// disables it.
+    /// </summary>
+    public TimeSpan SilenceTimeout { get; set; } = TimeSpan.FromMinutes(3);
+
     /// <summary>Starts WebSocket listener.</summary>
     public Task StartListenerAsync(ZaloSession session, CancellationToken ct)
     {
@@ -369,7 +376,10 @@ public sealed class ZaloWebClient : IZaloClient
         ZaloWsListener listener = new(
             session,
             msg => this.MessageReceived?.Invoke(this, msg),
-            status => this.StatusChanged?.Invoke(this, status));
+            status => this.StatusChanged?.Invoke(this, status))
+        {
+            SilenceTimeout = this.SilenceTimeout,
+        };
 
         string wsUrl = BuildWsUrl(session.WsUrls[0]);
         return listener.RunAsync(wsUrl, ct).ContinueWith(_ => { }, ct, TaskContinuationOptions.None, TaskScheduler.Default);
