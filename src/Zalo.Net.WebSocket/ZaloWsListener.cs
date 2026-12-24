@@ -37,14 +37,13 @@ public sealed class ZaloWsListener
 
     /// <summary>
     /// Gets or sets how long the server may send nothing before the connection counts as lost, even though no error was
-    /// reported (a path that died without closing). The limit applies only after the server has answered
-    /// <see cref="AnsweredSyncsBeforeLimit"/> periodic syncs on this connection, so a server that does not answer them is
-    /// never cut off, and it is never shorter than four sync intervals. <see cref="TimeSpan.Zero"/> disables it.
+    /// reported (a path that died without closing). The limit applies only after the server has answered three periodic
+    /// syncs on this connection, so a server that does not answer them is never cut off, and it is never shorter than the
+    /// time four syncs take. <see cref="TimeSpan.Zero"/> disables it.
     /// </summary>
     public TimeSpan SilenceTimeout { get; set; } = TimeSpan.FromMinutes(3);
 
-    /// <summary>How many periodic syncs the server must have answered before <see cref="SilenceTimeout"/> applies.</summary>
-    public const int AnsweredSyncsBeforeLimit = 3;
+    private const int AnsweredSyncsBeforeLimit = 3;
 
     private const int InitialBufferSize = 4 * 1024;
 
@@ -241,10 +240,13 @@ public sealed class ZaloWsListener
             return Timeout.InfiniteTimeSpan;
         }
 
-        // A sync is sent on a ping, so the longer of the two is the real distance between two syncs.
-        TimeSpan ping = TimeSpan.FromMilliseconds(_session.PingIntervalMs);
-        TimeSpan least = 4 * (this.HistorySyncInterval > ping ? this.HistorySyncInterval : ping);
-        return this.SilenceTimeout > least ? this.SilenceTimeout : least;
+        // A sync goes out with a ping, so the real distance between two syncs is a whole number of ping intervals.
+        double ping = Math.Max(1, _session.PingIntervalMs);
+        double sync = Math.Ceiling(this.HistorySyncInterval.TotalMilliseconds / ping) * ping;
+        double limit = Math.Max(this.SilenceTimeout.TotalMilliseconds, 4 * sync);
+
+        // A timer takes at most uint.MaxValue - 1 milliseconds; anything longer means never.
+        return limit < uint.MaxValue - 1 ? TimeSpan.FromMilliseconds(limit) : Timeout.InfiniteTimeSpan;
     }
 
     // receiveToken is ct plus the silence limit. The limit runs only while a receive waits, so a slow consumer of the
@@ -719,7 +721,7 @@ public sealed class ZaloWsListener
 
     private async Task PingLoopAsync(ClientWebSocket ws, int intervalMs, SyncAnswers answers, CancellationToken ct)
     {
-        DateTimeOffset lastSync = DateTimeOffset.MinValue;
+        long? lastSync = null; // on the monotonic clock: a wall clock set back must not stop the syncs
         try
         {
             while (!ct.IsCancellationRequested)
@@ -741,9 +743,9 @@ public sealed class ZaloWsListener
                 // lúc ngắt thì phải chủ động xin lại danh sách tin gần đây (cmd 510 người /
                 // 511 nhóm) rồi để DispatchMessages xử lý như tin đến bình thường.
                 if (this.HistorySyncInterval > TimeSpan.Zero
-                    && DateTimeOffset.UtcNow - lastSync >= this.HistorySyncInterval)
+                    && (lastSync is not { } last || Environment.TickCount64 - last >= this.HistorySyncInterval.TotalMilliseconds))
                 {
-                    lastSync = DateTimeOffset.UtcNow;
+                    lastSync = Environment.TickCount64;
                     answers.Asked();
                     await ws.SendAsync(s_sync510Frame, WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);
                     await ws.SendAsync(s_sync511Frame, WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);

@@ -23,6 +23,12 @@ namespace Zalo.Net.WebSocket.Tests;
 /// </summary>
 public sealed class SilentConnectionTests
 {
+    // As in the listener.
+    private const int AnswersNeeded = 3;
+
+    // A stalled receive loop can take two answers for one, so a server that has to prove itself gives many.
+    private const int PlentyOfAnswers = 20;
+
     private static readonly TimeSpan s_guard = TimeSpan.FromSeconds(30);
 
     // Longer than the silence limit of the tests (four ping intervals of 50 ms at least, 400 ms configured).
@@ -31,7 +37,7 @@ public sealed class SilentConnectionTests
     [Fact]
     public async Task ServerThatStopsAnswering_EndsTheRunAsDisconnected()
     {
-        await using Server server = new(answers: ZaloWsListener.AnsweredSyncsBeforeLimit);
+        await using Server server = new(answers: PlentyOfAnswers);
         ConcurrentQueue<ZaloConnectionStatus> statuses = new();
         ZaloWsListener listener = MakeListener(statuses);
 
@@ -45,7 +51,7 @@ public sealed class SilentConnectionTests
 
     [Theory]
     [InlineData(0)]
-    [InlineData(ZaloWsListener.AnsweredSyncsBeforeLimit - 1)]
+    [InlineData(AnswersNeeded - 1)]
     public async Task ServerThatNeverProvedToAnswer_IsNotCutOff(int answers)
     {
         await using Server server = new(answers);
@@ -71,13 +77,15 @@ public sealed class SilentConnectionTests
         Assert.Equal(ZaloWsListener.DisconnectReason.Clean, await run.WaitAsync(s_guard));
     }
 
-    [Fact]
-    public async Task ZeroTimeout_DisablesTheLimit()
+    [Theory]
+    [InlineData(0L)]
+    [InlineData(long.MaxValue)]
+    public async Task ZeroOrEndlessTimeout_DisablesTheLimit(long ticks)
     {
-        await using Server server = new(answers: ZaloWsListener.AnsweredSyncsBeforeLimit);
+        await using Server server = new(answers: PlentyOfAnswers);
         using CancellationTokenSource stop = new();
         ZaloWsListener listener = MakeListener(new());
-        listener.SilenceTimeout = TimeSpan.Zero;
+        listener.SilenceTimeout = TimeSpan.FromTicks(ticks);
         Task<ZaloWsListener.DisconnectReason> run = listener.RunAsync(server.Url, stop.Token);
 
         await StaysOpenAsync(run);
@@ -97,11 +105,11 @@ public sealed class SilentConnectionTests
         {
             // The first message after the limit applies holds the receive loop for longer than the limit.
             int count = Interlocked.Increment(ref received);
-            if (count == ZaloWsListener.AnsweredSyncsBeforeLimit + 1)
+            if (count == AnswersNeeded + 1)
             {
                 Thread.Sleep(s_wellPastTheLimit);
             }
-            else if (count > ZaloWsListener.AnsweredSyncsBeforeLimit + 3)
+            else if (count > AnswersNeeded + 3)
             {
                 _ = wentOn.TrySetResult();
             }
