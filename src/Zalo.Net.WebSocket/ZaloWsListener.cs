@@ -35,6 +35,17 @@ public sealed class ZaloWsListener
     /// </summary>
     public TimeSpan HistorySyncInterval { get; set; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// Gets or sets how long the server may send nothing before the connection counts as lost, even though no error was
+    /// reported (a path that died without closing). The limit applies only after the server has answered
+    /// <see cref="AnsweredSyncsBeforeLimit"/> periodic syncs on this connection, so a server that does not answer them is
+    /// never cut off, and it is never shorter than four sync intervals. <see cref="TimeSpan.Zero"/> disables it.
+    /// </summary>
+    public TimeSpan SilenceTimeout { get; set; } = TimeSpan.FromMinutes(3);
+
+    /// <summary>How many periodic syncs the server must have answered before <see cref="SilenceTimeout"/> applies.</summary>
+    public const int AnsweredSyncsBeforeLimit = 3;
+
     private const int InitialBufferSize = 4 * 1024;
 
     /// <summary>
@@ -95,12 +106,21 @@ public sealed class ZaloWsListener
         }
 
         using CancellationTokenSource pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        Task pingTask = this.PingLoopAsync(ws, _session.PingIntervalMs, pingCts.Token);
+        SyncAnswers answers = new();
+        Task pingTask = this.PingLoopAsync(ws, _session.PingIntervalMs, answers, pingCts.Token);
+        using CancellationTokenSource silence = new();
+        using CancellationTokenSource receive = CancellationTokenSource.CreateLinkedTokenSource(ct, silence.Token);
 
         DisconnectReason reason;
         try
         {
-            reason = await this.ReceiveLoopAsync(ws, ct).ConfigureAwait(false);
+            reason = await this.ReceiveLoopAsync(ws, answers, silence, receive.Token, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (silence.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            // The cancelled receive has aborted the socket.
+            reason = DisconnectReason.Transient;
+            _onStatus(new ZaloSessionStatusChanged(_session.Uid, ZaloConnectionStatus.Disconnected, "The server sent nothing within the silence limit."));
         }
         catch (OperationCanceledException)
         {
@@ -192,7 +212,45 @@ public sealed class ZaloWsListener
         }
     }
 
-    private async Task<DisconnectReason> ReceiveLoopAsync(ClientWebSocket ws, CancellationToken ct)
+    /// <summary>
+    /// Counts the periodic syncs of one connection that the server answered, at most one answer per sync. The ping loop
+    /// reports what it sent and the receive loop what arrived.
+    /// </summary>
+    private sealed class SyncAnswers
+    {
+        private int _asked;
+        private int _answered;
+
+        public void Asked() => Volatile.Write(ref _asked, 1);
+
+        public void Received(int cmd)
+        {
+            if (cmd is 510 or 511 && Interlocked.Exchange(ref _asked, 0) == 1)
+            {
+                _answered++;
+            }
+        }
+
+        public bool Proven => _answered >= AnsweredSyncsBeforeLimit;
+    }
+
+    private TimeSpan EffectiveSilenceLimit(SyncAnswers answers)
+    {
+        if (this.SilenceTimeout <= TimeSpan.Zero || this.HistorySyncInterval <= TimeSpan.Zero || !answers.Proven)
+        {
+            return Timeout.InfiniteTimeSpan;
+        }
+
+        // A sync is sent on a ping, so the longer of the two is the real distance between two syncs.
+        TimeSpan ping = TimeSpan.FromMilliseconds(_session.PingIntervalMs);
+        TimeSpan least = 4 * (this.HistorySyncInterval > ping ? this.HistorySyncInterval : ping);
+        return this.SilenceTimeout > least ? this.SilenceTimeout : least;
+    }
+
+    // receiveToken is ct plus the silence limit. The limit runs only while a receive waits, so a slow consumer of the
+    // events does not count as a silent server.
+    private async Task<DisconnectReason> ReceiveLoopAsync(
+        ClientWebSocket ws, SyncAnswers answers, CancellationTokenSource silence, CancellationToken receiveToken, CancellationToken ct)
     {
         CipherState state = new();
         byte[] buffer = ArrayPool<byte>.Shared.Rent(InitialBufferSize);
@@ -200,7 +258,8 @@ public sealed class ZaloWsListener
         {
             while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open)
             {
-                (RentedArray frame, WebSocketMessageType msgType) = await ReceiveFullFrameAsync(ws, buffer, ct).ConfigureAwait(false);
+                (RentedArray frame, WebSocketMessageType msgType) = await ReceiveFullFrameAsync(
+                    ws, buffer, silence, this.EffectiveSilenceLimit(answers), receiveToken).ConfigureAwait(false);
                 using (frame)
                 {
                     if (msgType == WebSocketMessageType.Close)
@@ -213,6 +272,8 @@ public sealed class ZaloWsListener
                         continue;
                     }
 
+                    (_, int cmd, _) = WsFrameCodec.ParseHeader(frame.Array.AsSpan(0, frame.Length));
+                    answers.Received(cmd);
                     await this.DispatchFrameInternalAsync(frame.Array!, frame.Length, state, ct).ConfigureAwait(false);
                 }
             }
@@ -237,9 +298,9 @@ public sealed class ZaloWsListener
     }
 
     private static async Task<(RentedArray Frame, WebSocketMessageType Type)> ReceiveFullFrameAsync(
-        ClientWebSocket ws, byte[] buf, CancellationToken ct)
+        ClientWebSocket ws, byte[] buf, CancellationTokenSource silence, TimeSpan limit, CancellationToken ct)
     {
-        WebSocketReceiveResult result = await ws.ReceiveAsync(new ArraySegment<byte>(buf), ct).ConfigureAwait(false);
+        WebSocketReceiveResult result = await ReceiveAsync(ws, buf, silence, limit, ct).ConfigureAwait(false);
         if (result.MessageType == WebSocketMessageType.Close)
         {
             return (RentedArray.Empty, WebSocketMessageType.Close);
@@ -258,7 +319,7 @@ public sealed class ZaloWsListener
 
         while (true)
         {
-            result = await ws.ReceiveAsync(new ArraySegment<byte>(buf), ct).ConfigureAwait(false);
+            result = await ReceiveAsync(ws, buf, silence, limit, ct).ConfigureAwait(false);
             if (result.MessageType == WebSocketMessageType.Close)
             {
                 ArrayPool<byte>.Shared.Return(accumulated);
@@ -281,6 +342,15 @@ public sealed class ZaloWsListener
                 return (new RentedArray(accumulated, total), result.MessageType);
             }
         }
+    }
+
+    private static async Task<WebSocketReceiveResult> ReceiveAsync(
+        ClientWebSocket ws, byte[] buf, CancellationTokenSource silence, TimeSpan limit, CancellationToken ct)
+    {
+        silence.CancelAfter(limit);
+        WebSocketReceiveResult result = await ws.ReceiveAsync(new ArraySegment<byte>(buf), ct).ConfigureAwait(false);
+        silence.CancelAfter(Timeout.InfiniteTimeSpan);
+        return result;
     }
 
     internal Task DispatchFrameAsync(byte[] frameBytes, CipherState state, CancellationToken ct) =>
@@ -647,7 +717,7 @@ public sealed class ZaloWsListener
             IsMentionAll: isMentionAll);
     }
 
-    private async Task PingLoopAsync(ClientWebSocket ws, int intervalMs, CancellationToken ct)
+    private async Task PingLoopAsync(ClientWebSocket ws, int intervalMs, SyncAnswers answers, CancellationToken ct)
     {
         DateTimeOffset lastSync = DateTimeOffset.MinValue;
         try
@@ -674,6 +744,7 @@ public sealed class ZaloWsListener
                     && DateTimeOffset.UtcNow - lastSync >= this.HistorySyncInterval)
                 {
                     lastSync = DateTimeOffset.UtcNow;
+                    answers.Asked();
                     await ws.SendAsync(s_sync510Frame, WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);
                     await ws.SendAsync(s_sync511Frame, WebSocketMessageType.Binary, endOfMessage: true, ct).ConfigureAwait(false);
                 }
