@@ -80,6 +80,24 @@ public sealed class ZaloHttpClient : IDisposable
         }
     }
 
+    private ZaloHttpClient(string userAgent, HttpMessageHandler handler)
+    {
+        _userAgent = userAgent;
+        _cookies = new CookieStore();
+        _http = new HttpClient(handler, disposeHandler: false);
+        _disposeClient = true;
+    }
+
+    /// <summary>
+    /// Creates a client that sends through <paramref name="handler"/>, which must not follow redirects or keep cookies
+    /// itself. The caller keeps ownership of the handler.
+    /// </summary>
+    public static ZaloHttpClient CreateWithHandler(string userAgent, HttpMessageHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return new ZaloHttpClient(userAgent, handler);
+    }
+
     private static HttpClient GetOrCreateProxyClient(IWebProxy proxy)
     {
         return s_proxyClients.GetValue(proxy, static p =>
@@ -299,7 +317,10 @@ public sealed class ZaloHttpClient : IDisposable
 
         if (!resp.IsSuccessStatusCode && resp.StatusCode != HttpStatusCode.Found)
         {
-            throw new ZaloApiException(string.Format(CultureInfo.InvariantCulture, "HTTP {0} {1}", (int)resp.StatusCode, resp.ReasonPhrase));
+            throw new ZaloApiException(string.Format(CultureInfo.InvariantCulture, "HTTP {0} {1}", (int)resp.StatusCode, resp.ReasonPhrase))
+            {
+                HttpStatus = (int)resp.StatusCode
+            };
         }
         await using System.IO.Stream stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         return await JsonNode.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
