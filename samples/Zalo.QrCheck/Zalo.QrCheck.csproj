@@ -5,6 +5,7 @@
     <TargetFramework>net10.0</TargetFramework>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
     <NoWarn>$(NoWarn);IL2026;IL3050;IDE0005;IDE0211;IDE0060;IDE0011;IDE0010;IDE0008;IDE0130;CA1869;CA1303;CA1304;CA1305;CA1307;CA1311</NoWarn>
   </PropertyGroup>
 
