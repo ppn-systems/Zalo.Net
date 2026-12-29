@@ -102,6 +102,37 @@ public sealed record ZaloQrSession(
     System.DateTimeOffset ExpiresAt);
 
 /// <summary>
+/// The step a QR login had reached when it failed.
+/// </summary>
+public enum ZaloLoginStep
+{
+    /// <summary>Waiting for the QR code to be scanned.</summary>
+    Scan,
+
+    /// <summary>Waiting for the confirmation on the phone.</summary>
+    Confirm,
+
+    /// <summary>Turning the confirmation into session cookies.</summary>
+    CheckSession,
+
+    /// <summary>Asking for the keys of the new session.</summary>
+    LoginInfo
+}
+
+/// <summary>
+/// Why a QR login failed. It carries codes and type names only, never text from Zalo, a URL or a proxy, so it can be logged.
+/// </summary>
+/// <param name="Step">The step that failed.</param>
+/// <param name="ErrorCode">Zalo's own error code, if it gave one.</param>
+/// <param name="HttpStatus">The HTTP status of the refused request, if that was the failure.</param>
+/// <param name="ErrorType">The type name of the exception, if one ended the login.</param>
+public sealed record ZaloLoginFailure(
+    ZaloLoginStep Step,
+    int? ErrorCode = null,
+    int? HttpStatus = null,
+    string? ErrorType = null);
+
+/// <summary>
 /// State snapshot during QR code login polling.
 /// </summary>
 public sealed record ZaloLoginState(
@@ -109,7 +140,8 @@ public sealed record ZaloLoginState(
     ZaloLoginStatus Status,
     string? DisplayName = null,
     string? AvatarUrl = null,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    ZaloLoginFailure? Failure = null);
 
 /// <summary>
 /// Active Zalo session details including service mappings, WS endpoints, and optional Proxy routing.

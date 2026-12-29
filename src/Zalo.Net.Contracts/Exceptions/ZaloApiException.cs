@@ -14,6 +14,11 @@ public class ZaloApiException : System.Exception
     public int? Code { get; }
 
     /// <summary>
+    /// Gets the HTTP status of the refused request, if the failure was an HTTP one.
+    /// </summary>
+    public int? HttpStatus { get; init; }
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="ZaloApiException"/> class with a message and error code.
     /// </summary>
     /// <param name="message">The error message.</param>

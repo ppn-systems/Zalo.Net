@@ -22,6 +22,7 @@ namespace Zalo.Net;
 public sealed class ZaloWebClient : IZaloClient
 {
     private readonly System.Net.IWebProxy? _proxy;
+    private readonly System.Net.Http.HttpMessageHandler? _handler;
     private readonly Dictionary<Guid, QrSession> _qrSessions = [];
     private readonly Lock _lock = new();
 
@@ -35,6 +36,18 @@ public sealed class ZaloWebClient : IZaloClient
     /// </summary>
     public ZaloWebClient(System.Net.IWebProxy? proxy = null) => _proxy = proxy;
 
+    private ZaloWebClient(System.Net.Http.HttpMessageHandler handler) => _handler = handler;
+
+    /// <summary>
+    /// Creates a client whose QR login sends through <paramref name="handler"/>; see
+    /// <see cref="ZaloHttpClient.CreateWithHandler"/>. The caller keeps ownership of the handler.
+    /// </summary>
+    public static ZaloWebClient CreateWithHandler(System.Net.Http.HttpMessageHandler handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        return new ZaloWebClient(handler);
+    }
+
 #pragma warning disable CS0067
     /// <summary>Occurs when an inbound WebSocket message is received.</summary>
     public event EventHandler<ZaloMessageEvent>? MessageReceived;
@@ -47,7 +60,7 @@ public sealed class ZaloWebClient : IZaloClient
     public async Task<ZaloQrSession> StartQrLoginAsync(CancellationToken ct = default)
     {
         string ua = ZaloConstants.Protocol.DefaultUserAgent;
-        ZaloHttpClient http = new(ua, proxy: _proxy);
+        ZaloHttpClient http = _handler is null ? new(ua, proxy: _proxy) : ZaloHttpClient.CreateWithHandler(ua, _handler);
 
         string code, image;
         string version;
@@ -133,10 +146,10 @@ public sealed class ZaloWebClient : IZaloClient
 
         string? displayName = null;
         string? avatar = null;
+        ZaloLoginStep step = ZaloLoginStep.Scan;
 
         try
         {
-
             while (!sessionCt.IsCancellationRequested && DateTimeOffset.UtcNow < session.ExpiresAt)
             {
                 JsonNode? scanResult = null;
@@ -147,6 +160,12 @@ public sealed class ZaloWebClient : IZaloClient
                 catch (ZaloApiException ex) when (ex.Message.Contains("429", StringComparison.Ordinal))
                 {
                     await Task.Delay(4000, sessionCt).ConfigureAwait(false);
+                    continue;
+                }
+                catch (Exception ex) when (IsPassingFault(ex))
+                {
+                    // One lost poll must not end the login: the same question is asked again until the window closes.
+                    await Task.Delay(1000, sessionCt).ConfigureAwait(false);
                     continue;
                 }
 
@@ -196,6 +215,7 @@ public sealed class ZaloWebClient : IZaloClient
                 return;
             }
 
+            step = ZaloLoginStep.Confirm;
             while (!sessionCt.IsCancellationRequested && DateTimeOffset.UtcNow < session.ConfirmExpiresAt)
             {
                 JsonNode? confirmResult = null;
@@ -206,6 +226,12 @@ public sealed class ZaloWebClient : IZaloClient
                 catch (ZaloApiException ex) when (ex.Message.Contains("429", StringComparison.Ordinal))
                 {
                     await Task.Delay(4000, sessionCt).ConfigureAwait(false);
+                    continue;
+                }
+                catch (Exception ex) when (IsPassingFault(ex))
+                {
+                    // One lost poll must not end the login: the same question is asked again until the window closes.
+                    await Task.Delay(1000, sessionCt).ConfigureAwait(false);
                     continue;
                 }
 
@@ -230,14 +256,17 @@ public sealed class ZaloWebClient : IZaloClient
                     lock (_lock)
                     {
                         session.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Failed, displayName, avatar,
-                            $"Unexpected confirm error_code {errorCode}");
+                            $"Unexpected confirm error_code {errorCode}",
+                            new ZaloLoginFailure(ZaloLoginStep.Confirm, errorCode));
                     }
                     return;
                 }
 
+                step = ZaloLoginStep.CheckSession;
                 await LoginQrApis.CheckSessionAsync(session.Http, sessionCt).ConfigureAwait(false);
 
-                JsonNode? userInfo = await LoginQrApis.GetUserInfoAsync(session.Http, sessionCt).ConfigureAwait(false);
+                // The profile only improves the name and picture; the uid also comes with the confirmation and the login.
+                JsonNode? userInfo = await TryOptionalAsync(LoginQrApis.GetUserInfoAsync(session.Http, sessionCt), sessionCt).ConfigureAwait(false);
                 JsonNode? userData = userInfo?["data"] ?? userInfo;
                 string uid = userData?["uid"]?.ToString()
                                ?? confirmResult["data"]?["userId"]?.ToString()
@@ -255,8 +284,9 @@ public sealed class ZaloWebClient : IZaloClient
                 ParamsEncryptor encryptor = new(ZaloConstants.Protocol.ApiType, imei, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
                 string enk = encryptor.GetEncryptKey();
 
+                step = ZaloLoginStep.LoginInfo;
                 JsonNode? loginData = await LoginApis.GetLoginInfoAsync(session.Http, imei, "vi", enk, sessionCt).ConfigureAwait(false);
-                _ = await LoginApis.GetServerInfoAsync(session.Http, imei, sessionCt).ConfigureAwait(false);
+                _ = await TryOptionalAsync(LoginApis.GetServerInfoAsync(session.Http, imei, sessionCt), sessionCt).ConfigureAwait(false);
 
                 if (string.IsNullOrWhiteSpace(uid))
                 {
@@ -295,8 +325,34 @@ public sealed class ZaloWebClient : IZaloClient
                 ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.Auth.SessionExpired, new { QrLoginError = ex.Message });
             }
             const string safeMessage = "QR login failed due to an internal error.";
-            lock (_lock) { session.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Failed, displayName, avatar, safeMessage); }
+            lock (_lock) { session.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Failed, displayName, avatar, safeMessage, FailureOf(step, ex)); }
             this.StatusChanged?.Invoke(this, new ZaloSessionStatusChanged("", ZaloConnectionStatus.SessionExpired, safeMessage));
+        }
+    }
+
+    // Codes and type names only: the text of an exception may hold a proxy address or what Zalo wrote.
+    private static ZaloLoginFailure FailureOf(ZaloLoginStep step, Exception exception)
+        => exception is ZaloApiException api
+            ? new ZaloLoginFailure(step, api.Code, api.HttpStatus, nameof(ZaloApiException))
+            : new ZaloLoginFailure(step, null, null, exception.GetType().Name);
+
+    // A dropped connection or a server error of one poll says nothing about the login itself. A proxy that refuses the
+    // tunnel is not passing.
+    private static bool IsPassingFault(Exception exception)
+        => exception is System.Net.Http.HttpRequestException { HttpRequestError: not System.Net.Http.HttpRequestError.ProxyTunnelError }
+            or System.IO.IOException
+            or ZaloApiException { HttpStatus: >= 500 };
+
+    // An answer the login can do without: its failure is not the login's.
+    private static async Task<JsonNode?> TryOptionalAsync(Task<JsonNode?> read, CancellationToken ct)
+    {
+        try
+        {
+            return await read.ConfigureAwait(false);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return null;
         }
     }
 
@@ -327,7 +383,7 @@ public sealed class ZaloWebClient : IZaloClient
         using ZaloHttpClient http = new(material.UserAgent, cookies, proxy);
 
         JsonNode? loginData = await LoginApis.GetLoginInfoAsync(http, material.Imei, material.Language, material.SecretKey, ct).ConfigureAwait(false);
-        JsonNode? serverData = await LoginApis.GetServerInfoAsync(http, material.Imei, ct).ConfigureAwait(false);
+        _ = await TryOptionalAsync(LoginApis.GetServerInfoAsync(http, material.Imei, ct), ct).ConfigureAwait(false);
 
         string uid = loginData?["uid"]?.ToString()
                   ?? loginData?["userId"]?.ToString()
@@ -336,7 +392,6 @@ public sealed class ZaloWebClient : IZaloClient
         string secretKey = loginData?["zpw_enk"]?.GetValue<string>() ?? material.SecretKey;
         string[] wsUrls = ExtractWsUrls(loginData);
         IReadOnlyDictionary<string, string[]> svcMap = ExtractServiceMap(loginData);
-        _ = serverData;
 
         if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.Auth.SessionLoaded))
         {
