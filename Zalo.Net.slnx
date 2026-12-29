@@ -11,6 +11,7 @@
     <Project Path="mcp/Zalo.Net.Mcp/Zalo.Net.Mcp.csproj" />
   </Folder>
   <Folder Name="/samples/">
+    <Project Path="samples/Zalo.QrCheck/Zalo.QrCheck.csproj" />
     <Project Path="samples/Zalo.Net.SampleBot/Zalo.Net.SampleBot.csproj" />
   </Folder>
   <Folder Name="/tests/">
