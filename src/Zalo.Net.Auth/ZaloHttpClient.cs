@@ -21,19 +21,9 @@ namespace Zalo.Net.Auth;
 /// </summary>
 public sealed class ZaloHttpClient : IDisposable
 {
-    private static readonly SocketsHttpHandler s_sharedHandler = new()
-    {
-        UseCookies = false,
-        AllowAutoRedirect = false,
-        AutomaticDecompression = DecompressionMethods.GZip
-                               | DecompressionMethods.Deflate
-                               | DecompressionMethods.Brotli,
-        PooledConnectionLifetime = TimeSpan.FromMinutes(15),
-        PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
-        EnableMultipleHttp2Connections = true
-    };
-
-    private static readonly HttpClient s_sharedClient = new(s_sharedHandler, disposeHandler: false);
+    // One account's requests never travel on a connection another account used: a server may tie what it knows of a
+    // login to the connection. Keyed by the cookie store, which lives as long as the session it belongs to.
+    private static readonly ConditionalWeakTable<CookieStore, HttpClient> s_accountClients = new();
 
     // Keyed by proxy instance identity; entries are reclaimed automatically once the caller's
     // IWebProxy is no longer referenced, instead of pinning a fresh handler forever.
@@ -70,8 +60,9 @@ public sealed class ZaloHttpClient : IDisposable
 
         if (proxy is null)
         {
-            _http = s_sharedClient;
-            _disposeClient = false;
+            // Without a cookie store this is a login of its own: its connections end with it.
+            _disposeClient = cookies is null;
+            _http = cookies is null ? CreateClient(null) : s_accountClients.GetValue(cookies, static _ => CreateClient(null));
         }
         else
         {
@@ -99,24 +90,28 @@ public sealed class ZaloHttpClient : IDisposable
     }
 
     private static HttpClient GetOrCreateProxyClient(IWebProxy proxy)
+        => s_proxyClients.GetValue(proxy, CreateClient);
+
+    private static HttpClient CreateClient(IWebProxy? proxy)
     {
-        return s_proxyClients.GetValue(proxy, static p =>
+        SocketsHttpHandler handler = new()
         {
-            SocketsHttpHandler handler = new()
-            {
-                UseCookies = false,
-                AllowAutoRedirect = false,
-                AutomaticDecompression = DecompressionMethods.GZip
-                                       | DecompressionMethods.Deflate
-                                       | DecompressionMethods.Brotli,
-                Proxy = p,
-                UseProxy = true,
-                PooledConnectionLifetime = TimeSpan.FromMinutes(15),
-                PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
-                EnableMultipleHttp2Connections = true
-            };
-            return new HttpClient(handler, disposeHandler: true);
-        });
+            UseCookies = false,
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.GZip
+                                   | DecompressionMethods.Deflate
+                                   | DecompressionMethods.Brotli,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(15),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
+            EnableMultipleHttp2Connections = true
+        };
+        if (proxy is not null)
+        {
+            handler.Proxy = proxy;
+            handler.UseProxy = true;
+        }
+
+        return new HttpClient(handler, disposeHandler: true);
     }
 
     /// <summary>

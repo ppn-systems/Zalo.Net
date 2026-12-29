@@ -7,48 +7,59 @@ using System.Text;
 using Zalo.Net;
 using Zalo.Net.Contracts;
 
-// One QR login that says where it ends. It keeps the session in memory only, and prints no name, id, cookie or key.
+// Two QR logins in one process, the first session still open during the second; each says where it ends.
+// The sessions stay in memory only, and no name, id, cookie or key is printed.
 System.Console.OutputEncoding = Encoding.UTF8;
-using ZaloWebClient client = new();
-ZaloQrSession qr = await client.StartQrLoginAsync();
-System.Console.WriteLine(TerminalQr.Render(Convert.FromBase64String(qr.QrImageBase64)));
-System.Console.WriteLine("Quét mã bằng Zalo trên điện thoại rồi bấm xác nhận.");
+ZaloSession? first = await LoginAsync(1);
+ZaloSession? second = await LoginAsync(2);
+System.Console.WriteLine($"Kết quả: lần 1 {(first is null ? "hỏng" : "được")}, lần 2 {(second is null ? "hỏng" : "được")}.");
 
-ZaloLoginStatus last = ZaloLoginStatus.Pending;
-while (true)
+static async Task<ZaloSession?> LoginAsync(int round)
 {
-    ZaloLoginState state = await client.PollQrStatusAsync(qr.SessionId);
-    if (state.Status != last)
-    {
-        last = state.Status;
-        System.Console.WriteLine($"Trạng thái: {state.Status}");
-    }
+    System.Console.WriteLine($"=== Lần {round} ===");
+    using ZaloWebClient client = new();
+    ZaloQrSession qr = await client.StartQrLoginAsync();
+    System.Console.WriteLine(TerminalQr.Render(Convert.FromBase64String(qr.QrImageBase64)));
+    System.Console.WriteLine("Quét mã bằng Zalo trên điện thoại rồi bấm xác nhận.");
 
-    if (state.Status is ZaloLoginStatus.Pending or ZaloLoginStatus.Scanned)
+    ZaloLoginStatus last = ZaloLoginStatus.Pending;
+    while (true)
     {
-        await Task.Delay(500);
-        continue;
-    }
+        ZaloLoginState state = await client.PollQrStatusAsync(qr.SessionId);
+        if (state.Status != last)
+        {
+            last = state.Status;
+            System.Console.WriteLine($"Trạng thái: {state.Status}");
+        }
 
-    if (state.Failure is { } failure)
-    {
-        System.Console.WriteLine($"Hỏng ở bước {failure.Step}, mã Zalo {failure.ErrorCode?.ToString() ?? "không có"}, HTTP {failure.HttpStatus?.ToString() ?? "không có"}, loại {failure.ErrorType ?? "không có"}");
-    }
+        if (state.Status is ZaloLoginStatus.Pending or ZaloLoginStatus.Scanned)
+        {
+            await Task.Delay(500);
+            continue;
+        }
 
-    if (state.Status == ZaloLoginStatus.Connected && client.ConsumePendingMaterial(qr.SessionId) is { } material)
-    {
+        if (state.Failure is { } failure)
+        {
+            System.Console.WriteLine($"Hỏng ở bước {failure.Step}, mã Zalo {failure.ErrorCode?.ToString() ?? "không có"}, HTTP {failure.HttpStatus?.ToString() ?? "không có"}, loại {failure.ErrorType ?? "không có"}");
+        }
+
+        if (state.Status != ZaloLoginStatus.Connected || client.ConsumePendingMaterial(qr.SessionId) is not { } material)
+        {
+            return null;
+        }
+
         try
         {
-            _ = await ZaloWebClient.LoginWithSessionAsync(material, CancellationToken.None);
+            ZaloSession session = await ZaloWebClient.LoginWithSessionAsync(material, CancellationToken.None);
             System.Console.WriteLine("Đăng nhập được hoàn toàn.");
+            return session;
         }
         catch (Exception ex)
         {
             System.Console.WriteLine($"Quét được nhưng mở phiên hỏng: {ex.GetType().Name}, mã Zalo {(ex as Zalo.Net.Contracts.Exceptions.ZaloApiException)?.Code?.ToString() ?? "không có"}");
+            return null;
         }
     }
-
-    return;
 }
 
 /// <summary>Draws the QR picture with half blocks, one character per module column and two modules per line.</summary>
