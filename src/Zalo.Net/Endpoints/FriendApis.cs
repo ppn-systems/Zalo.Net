@@ -81,8 +81,9 @@ internal static class FriendApis
     }
 
     /// <summary>
-    /// Reads the answer to a friend call and returns its data, which is <c>null</c> when Zalo sent none. Zalo can refuse in two
-    /// places: in the answer itself and in the encrypted data it carries.
+    /// Reads the answer to a friend call and returns its data: <c>null</c> when Zalo sent none, and the whole decrypted
+    /// object when that has no <c>data</c> of its own. Zalo can refuse in two places: in the answer itself and in the encrypted
+    /// data it carries.
     /// </summary>
     /// <exception cref="ZaloApiException">
     /// With <see cref="ZaloApiException.Code"/>: Zalo refused. Without it: the answer cannot be read, so the outcome is unknown.
@@ -110,7 +111,7 @@ internal static class FriendApis
         JsonNode? data = outer["data"];
         if (data?.GetValueKind() == JsonValueKind.String)
         {
-            data = DecryptAnswer(session, data.GetValue<string>(), operation);
+            data = DecryptAnswer(session, ReadText(data) ?? throw Unreadable(operation), operation);
         }
         if (data is not JsonObject inner)
         {
@@ -147,14 +148,29 @@ internal static class FriendApis
         {
             return;
         }
-        if (!int.TryParse(codeNode.ToString(), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int code))
+        if (!int.TryParse(ReadText(codeNode), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int code))
         {
             throw Unreadable(operation);
         }
         if (code != 0)
         {
-            string? message = answer["error_message"] is JsonValue value && value.TryGetValue(out string? text) ? text : null;
+            string? message = answer["error_message"] is JsonValue value && value.GetValueKind() == JsonValueKind.String
+                ? ReadText(value)
+                : null;
             throw new ZaloApiException(string.IsNullOrEmpty(message) ? $"{operation} failed ({code})" : message, code);
+        }
+    }
+
+    // Valid JSON can hold half a surrogate pair, such as a text cut inside an emoji, which cannot become a string.
+    private static string? ReadText(JsonNode node)
+    {
+        try
+        {
+            return node.ToString();
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
         }
     }
 
@@ -599,15 +615,23 @@ internal static class FriendApis
             return false;
         }
 
-        if (IsTruthy(d["is_friend"] ?? d["isFriend"]))
+        JsonNode? isFriend = d["is_friend"] ?? d["isFriend"];
+        JsonNode? isRequesting = d["is_requesting"] ?? d["isRequesting"];
+        JsonNode? isRequested = d["is_requested"] ?? d["isRequested"];
+        if (isFriend is null && isRequesting is null && isRequested is null)
+        {
+            return ZaloFriendshipStatus.Unknown;
+        }
+
+        if (IsTruthy(isFriend))
         {
             return ZaloFriendshipStatus.Friend;
         }
-        if (IsTruthy(d["is_requesting"] ?? d["isRequesting"]))
+        if (IsTruthy(isRequesting))
         {
             return ZaloFriendshipStatus.IncomingPending;
         }
-        if (IsTruthy(d["is_requested"] ?? d["isRequested"]))
+        if (IsTruthy(isRequested))
         {
             return ZaloFriendshipStatus.OutgoingPending;
         }

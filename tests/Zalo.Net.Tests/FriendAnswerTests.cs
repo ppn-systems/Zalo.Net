@@ -64,7 +64,9 @@ public sealed class FriendAnswerTests
         "[]",
         "{}",
         """{"error_code":"none"}""",
+        """{"error_code":"\ud83d"}""",
         """{"error_code":0,"data":"not encrypted"}""",
+        """{"error_code":0,"data":"\ud83d"}""",
         Encrypted("not json"),
         Encrypted("""{"error_code":"none"}"""));
 
@@ -89,6 +91,20 @@ public sealed class FriendAnswerTests
 
         Assert.Equal(999, ex.Code);
         Assert.Equal("refused", ex.Message);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RefusalWhoseMessageIsCutInsideAnEmoji_KeepsItsCode(bool inside)
+    {
+        const string refusal = """{"error_code":999,"error_message":"refused \ud83d"}""";
+        using Gateway gateway = new(200, inside ? Encrypted(refusal) : refusal);
+
+        ZaloApiException ex = await Assert.ThrowsAsync<ZaloApiException>(() => InvokeAsync(Accept, gateway));
+
+        Assert.Equal(999, ex.Code);
+        Assert.Contains("999", ex.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -142,6 +158,18 @@ public sealed class FriendAnswerTests
         using ZaloWebClient client = new();
 
         Assert.Equal(expected, await client.GetFriendRequestStatusAsync(MakeSession(gateway), UserId));
+    }
+
+    [Theory]
+    [InlineData("""{"error_code":0}""")]
+    [InlineData("""{"error_code":0,"data":{}}""")]
+    [InlineData("""{"error_code":0,"data":{"addFriendPrivacy":0}}""")]
+    public async Task Status_WithoutAnyFlag_IsUnknown(string answer)
+    {
+        using Gateway gateway = new(200, Encrypted(answer));
+        using ZaloWebClient client = new();
+
+        Assert.Equal(ZaloFriendshipStatus.Unknown, await client.GetFriendRequestStatusAsync(MakeSession(gateway), UserId));
     }
 
     [Fact]

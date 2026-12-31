@@ -79,6 +79,20 @@ public sealed class FriendEventTests
         Assert.Equal(new ZaloFriendEvent(ZaloFriendEventKind.Requested, Other, Other, Own, IsSelf: false), e);
     }
 
+    [Fact]
+    public async Task GreetingCutInsideAnEmoji_DoesNotLoseTheEvent()
+    {
+        // Half a surrogate pair is valid JSON, but no string can be read from it.
+        string data = $$"""{"fromUid":"{{Other}}","toUid":"{{Own}}","message":"Hi \ud83d"}""";
+
+        List<ZaloFriendEvent> events = await DispatchAsync(
+            Control("req_v2", data),
+            Control("req_v2", JsonSerializer.Serialize(data, ZaloJsonContext.Default.String)));
+
+        ZaloFriendEvent expected = new(ZaloFriendEventKind.Requested, Other, Other, Own, IsSelf: false);
+        Assert.Equal([expected, expected], events);
+    }
+
     [Theory]
     [InlineData("req")]
     [InlineData("seen_fr_req")]
@@ -160,7 +174,18 @@ public sealed class FriendEventTests
 
     [Fact]
     public async Task WithoutACallback_FriendEventsAreIgnored()
-        => await DispatchToAsync(null, Control("req_v2", Incoming));
+    {
+        List<string> diagnostics = [];
+        using IDisposable subscription = ZaloDiagnosticsEvents.Source.Subscribe(new Recorder(diagnostics));
+
+        await DispatchToAsync(null, Control("req_v2", Incoming));
+
+        // Calling the missing callback would be caught and only leave this trace.
+        lock (diagnostics)
+        {
+            Assert.DoesNotContain(diagnostics, text => text.Contains(nameof(NullReferenceException), StringComparison.Ordinal));
+        }
+    }
 
     [Fact]
     public void ClientWithoutFriendEvents_StillAcceptsASubscriber()

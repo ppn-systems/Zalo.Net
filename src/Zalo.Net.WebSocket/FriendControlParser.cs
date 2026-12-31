@@ -1,6 +1,7 @@
 // Copyright (c) 2026 PPN Corporation. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
+using System;
 using System.Globalization;
 using System.Linq;
 using System.Text.Json;
@@ -50,7 +51,9 @@ internal static class FriendControlParser
             fromUid = ReadUid(fields["fromUid"]);
             toUid = ReadUid(fields["toUid"]);
             userId = OtherPerson(fromUid, toUid, ownUid);
-            greeting = fields["message"] is JsonValue message && message.TryGetValue(out string? value) ? value : "";
+            greeting = fields["message"] is JsonValue message && message.GetValueKind() == JsonValueKind.String
+                ? ReadText(message) ?? ""
+                : "";
         }
         else
         {
@@ -91,9 +94,22 @@ internal static class FriendControlParser
     private static string? ReadId(JsonNode? node)
         => node is JsonValue value
             && value.GetValueKind() is JsonValueKind.String or JsonValueKind.Number
-            && node.ToString() is { Length: > 0 } text
+            && ReadText(value) is { Length: > 0 } text
             ? text
             : null;
+
+    // Valid JSON can hold half a surrogate pair, such as a greeting cut inside an emoji, which cannot become a string.
+    private static string? ReadText(JsonValue value)
+    {
+        try
+        {
+            return value.ToString();
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
 
     private static long? ReadTimestamp(JsonNode? node)
         => long.TryParse(ReadId(node), NumberStyles.None, CultureInfo.InvariantCulture, out long ms) && ms > 0 ? ms : null;
