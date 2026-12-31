@@ -605,6 +605,10 @@ public sealed class ZaloWebClient : IZaloClient
     }
 
     /// <summary>Sends a friend request to a user.</summary>
+    /// <exception cref="ZaloApiException">
+    /// Zalo refused (<see cref="ZaloApiException.Code"/> is set), or its answer could not be read (no code): the outcome is
+    /// then unknown.
+    /// </exception>
     public static async Task SendFriendRequestAsync(
         ZaloSession session, string userId, string? message = null, CancellationToken ct = default)
     {
@@ -614,7 +618,11 @@ public sealed class ZaloWebClient : IZaloClient
         await FriendApis.SendFriendRequestAsync(http, session, userId, message, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Accepts an incoming friend request from a user.</summary>
+    /// <summary>Accepts an incoming friend request from a user. The request is sent at most once.</summary>
+    /// <exception cref="ZaloApiException">
+    /// Zalo refused (<see cref="ZaloApiException.Code"/> is set), or its answer could not be read (no code): the outcome is
+    /// then unknown.
+    /// </exception>
     public static async Task AcceptFriendRequestAsync(
         ZaloSession session, string userId, CancellationToken ct = default)
     {

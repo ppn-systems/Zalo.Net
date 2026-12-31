@@ -11,6 +11,12 @@ public class ZaloApiException : System.Exception
     /// <summary>
     /// Gets the Zalo API error code, if available.
     /// </summary>
+    /// <remarks>
+    /// For the calls that send, accept, reject or withdraw a friend request, remove a friend, or read a request's status or
+    /// the recommendations, a code means that Zalo refused. <c>null</c> means that no code was read, because the request
+    /// failed at the HTTP level (<see cref="HttpStatus"/>) or the answer could not be read: Zalo may have carried out the
+    /// write, so its outcome is unknown.
+    /// </remarks>
     public int? Code { get; }
 
     /// <summary>

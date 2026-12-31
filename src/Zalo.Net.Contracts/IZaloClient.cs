@@ -167,14 +167,25 @@ public interface IZaloClient : IDisposable
         => throw new NotSupportedException();
 
     /// <summary>Checks the friendship/request status with a target user.</summary>
+    /// <exception cref="Exceptions.ZaloApiException">
+    /// Zalo refused (<see cref="Exceptions.ZaloApiException.Code"/> is set), or its answer could not be read (no code).
+    /// </exception>
     Task<ZaloFriendshipStatus> GetFriendRequestStatusAsync(ZaloSession session, string targetUserId, CancellationToken ct = default)
         => Task.FromResult(ZaloFriendshipStatus.Unknown);
 
-    /// <summary>Rejects an incoming friend request.</summary>
+    /// <summary>Rejects an incoming friend request. The request is sent at most once.</summary>
+    /// <exception cref="Exceptions.ZaloApiException">
+    /// Zalo refused (<see cref="Exceptions.ZaloApiException.Code"/> is set), or its answer could not be read (no code): the
+    /// outcome is then unknown.
+    /// </exception>
     Task RejectFriendRequestAsync(ZaloSession session, string targetUserId, CancellationToken ct = default)
         => Task.CompletedTask;
 
     /// <summary>Cancels/Undoes an outgoing friend request.</summary>
+    /// <exception cref="Exceptions.ZaloApiException">
+    /// Zalo refused (<see cref="Exceptions.ZaloApiException.Code"/> is set), or its answer could not be read (no code): the
+    /// outcome is then unknown.
+    /// </exception>
     Task UndoFriendRequestAsync(ZaloSession session, string targetUserId, CancellationToken ct = default)
         => Task.CompletedTask;
 
@@ -289,6 +300,10 @@ public interface IZaloClient : IDisposable
     // ─── Group 3: Extended Friend & Alias Management ─────────────────────────
 
     /// <summary>Unfriends / removes a user from the authenticated user's friend list.</summary>
+    /// <exception cref="Exceptions.ZaloApiException">
+    /// Zalo refused (<see cref="Exceptions.ZaloApiException.Code"/> is set), or its answer could not be read (no code): the
+    /// outcome is then unknown.
+    /// </exception>
     Task RemoveFriendAsync(ZaloSession session, string friendId, CancellationToken ct = default)
         => Task.CompletedTask;
 
@@ -297,6 +312,9 @@ public interface IZaloClient : IDisposable
         => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloFriendRequestItem>>([]);
 
     /// <summary>Gets the list of incoming friend requests and friend recommendations.</summary>
+    /// <exception cref="Exceptions.ZaloApiException">
+    /// Zalo refused (<see cref="Exceptions.ZaloApiException.Code"/> is set), or its answer could not be read (no code).
+    /// </exception>
     Task<System.Collections.Generic.IReadOnlyList<ZaloFriendRequestItem>> GetFriendRecommendationsAsync(ZaloSession session, CancellationToken ct = default)
         => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloFriendRequestItem>>([]);
 
