@@ -43,6 +43,12 @@ public sealed class ZaloWsListener
     /// </summary>
     public TimeSpan SilenceTimeout { get; set; } = TimeSpan.FromMinutes(3);
 
+    /// <summary>
+    /// Gets or sets the callback for changes of friend requests and friendships (controls with <c>act_type "fr"</c>).
+    /// <c>null</c>, the default, ignores them.
+    /// </summary>
+    public Action<ZaloFriendEvent>? OnFriendEvent { get; set; }
+
     private const int AnsweredSyncsBeforeLimit = 3;
 
     private const int InitialBufferSize = 4 * 1024;
@@ -452,7 +458,7 @@ public sealed class ZaloWsListener
                 try
                 {
                     JsonNode? payload = await WsFrameCodec.DecodeFrameBodyAsync(body, state.Key, ct).ConfigureAwait(false);
-                    this.DispatchControls(payload);
+                    this.DispatchControls(payload, cmd, subCmd);
                 }
                 catch (Exception ex)
                 {
@@ -481,7 +487,7 @@ public sealed class ZaloWsListener
         return node.GetValue<string>();
     }
 
-    private void DispatchControls(JsonNode? payload)
+    private void DispatchControls(JsonNode? payload, int cmd, byte subCmd)
     {
         if (payload is null)
         {
@@ -492,32 +498,72 @@ public sealed class ZaloWsListener
         {
             foreach (JsonNode? control in controls)
             {
-                JsonNode? content = control?["content"];
-                string? actType = GetStringSafe(content?["act_type"]);
-                if (actType == "file_done")
+                try
                 {
-                    string? fileId = GetStringSafe(content?["fileId"])
-                                  ?? GetStringSafe(content?["file_id"])
-                                  ?? GetStringSafe(content?["data"]?["fileId"]);
-
-                    string? fileUrl = GetStringSafe(content?["data"]?["url"])
-                                   ?? GetStringSafe(content?["fileUrl"])
-                                   ?? GetStringSafe(content?["url"]);
-
-                    if (!string.IsNullOrEmpty(fileId) && !string.IsNullOrEmpty(fileUrl))
-                    {
-                        if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.Internal.Information))
-                        {
-                            ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.Internal.Information, new { FileId = fileId, FileUrl = fileUrl });
-                        }
-                        ZaloFileDoneRegistry.Set(fileId, fileUrl);
-                    }
+                    this.DispatchControl(control, cmd, subCmd);
+                }
+                catch (Exception ex)
+                {
+                    // Only the type: the message of a subscriber's exception could name a person.
+                    WriteControlError(cmd, subCmd, ex.GetType().Name);
                 }
             }
         }
     }
 
+    private void DispatchControl(JsonNode? control, int cmd, byte subCmd)
+    {
+        JsonNode? content = control?["content"];
+        switch (GetStringSafe(content?["act_type"]))
+        {
+            case "file_done":
+                RegisterFileDone(content);
+                break;
 
+            case "fr" when this.OnFriendEvent is { } onFriendEvent
+                && FriendControlParser.KindOf(GetStringSafe(content?["act"])) is { } kind:
+                if (FriendControlParser.Parse(control!, kind, _session.Uid) is { } friendEvent)
+                {
+                    onFriendEvent(friendEvent);
+                }
+                else
+                {
+                    WriteControlError(cmd, subCmd, "The friend event names no other person.");
+                }
+                break;
+
+            default:
+                break;
+        }
+    }
+
+    private static void WriteControlError(int cmd, byte subCmd, string error)
+    {
+        if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.WebSocket.FrameError))
+        {
+            ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.WebSocket.FrameError, new { Cmd = cmd, SubCmd = subCmd, Error = error });
+        }
+    }
+
+    private static void RegisterFileDone(JsonNode? content)
+    {
+        string? fileId = GetStringSafe(content?["fileId"])
+                      ?? GetStringSafe(content?["file_id"])
+                      ?? GetStringSafe(content?["data"]?["fileId"]);
+
+        string? fileUrl = GetStringSafe(content?["data"]?["url"])
+                       ?? GetStringSafe(content?["fileUrl"])
+                       ?? GetStringSafe(content?["url"]);
+
+        if (!string.IsNullOrEmpty(fileId) && !string.IsNullOrEmpty(fileUrl))
+        {
+            if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.Internal.Information))
+            {
+                ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.Internal.Information, new { FileId = fileId, FileUrl = fileUrl });
+            }
+            ZaloFileDoneRegistry.Set(fileId, fileUrl);
+        }
+    }
 
     private static Task<string?> ExtractCipherKeyAsync(ReadOnlyMemory<byte> body)
     {

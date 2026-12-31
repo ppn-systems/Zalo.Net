@@ -20,6 +20,12 @@ public interface IZaloClient : IDisposable
     /// <summary>Occurs when an inbound WebSocket message is received.</summary>
     event EventHandler<ZaloMessageEvent>? MessageReceived;
 
+    /// <summary>
+    /// Occurs when a friend request is sent, withdrawn or rejected, and when a friendship begins or ends; see
+    /// <see cref="ZaloFriendEvent"/>. An implementation that does not provide this event never raises it.
+    /// </summary>
+    event EventHandler<ZaloFriendEvent>? FriendEventReceived { add { } remove { } }
+
     /// <summary>Occurs when the session connection status changes.</summary>
     event EventHandler<ZaloSessionStatusChanged>? StatusChanged;
 

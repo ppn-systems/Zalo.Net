@@ -201,6 +201,63 @@ public sealed record ZaloMessageEvent(
     bool IsMentionAll = false);
 
 /// <summary>
+/// What happened to a friend request or a friendship.
+/// </summary>
+public enum ZaloFriendEventKind
+{
+    /// <summary>A friend request was sent (<c>act "req_v2"</c>).</summary>
+    Requested,
+
+    /// <summary>A pending friend request was withdrawn by its sender (<c>act "undo_req"</c>).</summary>
+    Withdrawn,
+
+    /// <summary>A friend request was rejected (<c>act "reject"</c>).</summary>
+    Rejected,
+
+    /// <summary>The two users are now friends (<c>act "add"</c>). Zalo does not say who accepted, or on which device.</summary>
+    Added,
+
+    /// <summary>The two users are no longer friends (<c>act "remove"</c>).</summary>
+    Removed
+}
+
+/// <summary>
+/// Event payload emitted when a friend request or a friendship changes.
+/// </summary>
+/// <remarks>
+/// Zalo does not document these events. What they carry is known only from public clients (zca-js): the ids and the
+/// greeting, but no name, no picture and no request id. Whether Zalo sends again the events that were missed while
+/// disconnected is unknown, so do not rely on them alone. The ids and the greeting are personal data.
+/// </remarks>
+/// <param name="Kind">What happened.</param>
+/// <param name="UserId">The other person: never the account of the session.</param>
+/// <param name="FromUid">
+/// The acting side as Zalo names it, or <c>null</c> when the event names only one person, as <see cref="ZaloFriendEventKind.Added"/>
+/// and <see cref="ZaloFriendEventKind.Removed"/> do.
+/// </param>
+/// <param name="ToUid">The other side as Zalo names it, or <c>null</c> under the same condition.</param>
+/// <param name="IsSelf">
+/// Whether <paramref name="FromUid"/> is the account of the session; <c>null</c> when Zalo does not say who acted.
+/// </param>
+/// <param name="Greeting">The text sent with a friend request; empty when there is none.</param>
+/// <param name="ControlId">
+/// The id of the control that carried the event, or <c>null</c> when it has none. No public client describes one.
+/// </param>
+/// <param name="TimestampMs">
+/// The time of the control that carried the event, as sent (Zalo uses milliseconds for <c>ts</c> elsewhere), or <c>null</c>
+/// when it has none. No public client describes one, and the local time is never put in its place.
+/// </param>
+public sealed record ZaloFriendEvent(
+    ZaloFriendEventKind Kind,
+    string UserId,
+    string? FromUid = null,
+    string? ToUid = null,
+    bool? IsSelf = null,
+    string Greeting = "",
+    string? ControlId = null,
+    long? TimestampMs = null);
+
+/// <summary>
 /// Event payload emitted when the WebSocket connection status changes.
 /// </summary>
 public sealed record ZaloSessionStatusChanged(

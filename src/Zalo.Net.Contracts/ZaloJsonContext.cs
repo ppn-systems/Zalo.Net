@@ -18,6 +18,7 @@ namespace Zalo.Net.Contracts;
 [JsonSerializable(typeof(ZaloSession))]
 [JsonSerializable(typeof(ZaloAttachment))]
 [JsonSerializable(typeof(ZaloMessageEvent))]
+[JsonSerializable(typeof(ZaloFriendEvent))]
 [JsonSerializable(typeof(ZaloSessionStatusChanged))]
 [JsonSerializable(typeof(ZaloSendResult))]
 [JsonSerializable(typeof(ZaloUserProfile))]
