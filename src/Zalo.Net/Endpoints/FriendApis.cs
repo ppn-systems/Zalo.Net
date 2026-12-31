@@ -3,7 +3,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Net.Http;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -76,6 +78,106 @@ internal static class FriendApis
         }
 
         return dataNode;
+    }
+
+    /// <summary>
+    /// Reads the answer to a friend call and returns its data: <c>null</c> when Zalo sent none, and the whole decrypted
+    /// object when that has no <c>data</c> of its own. Zalo can refuse in two places: in the answer itself and in the encrypted
+    /// data it carries.
+    /// </summary>
+    /// <exception cref="ZaloApiException">
+    /// With <see cref="ZaloApiException.Code"/>: Zalo refused. Without it: the answer cannot be read, so the outcome is unknown.
+    /// </exception>
+    private static async Task<JsonNode?> ReadAnswerAsync(
+        HttpResponseMessage resp, ZaloSession session, string operation, CancellationToken ct)
+    {
+        JsonNode? answer;
+        try
+        {
+            answer = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        }
+        catch (JsonException ex)
+        {
+            throw Unreadable(operation, ex);
+        }
+
+        // An answer without a code is not one of Zalo's: it says neither yes nor no.
+        if (answer is not JsonObject outer || outer["error_code"] is null)
+        {
+            throw Unreadable(operation);
+        }
+        ThrowIfRefused(outer, operation);
+
+        JsonNode? data = outer["data"];
+        if (data?.GetValueKind() == JsonValueKind.String)
+        {
+            data = DecryptAnswer(session, ReadText(data) ?? throw Unreadable(operation), operation);
+        }
+        if (data is not JsonObject inner)
+        {
+            return data;
+        }
+
+        ThrowIfRefused(inner, operation);
+        return inner.TryGetPropertyValue("data", out JsonNode? innerData) ? innerData : inner;
+    }
+
+    private static JsonNode? DecryptAnswer(ZaloSession session, string encrypted, string operation)
+    {
+        if (string.IsNullOrWhiteSpace(encrypted))
+        {
+            return null;
+        }
+
+        string decrypted = ZaloCipher.DecodeAes(session.Material.SecretKey, encrypted)
+                        ?? ZaloCipher.DecodeAesUtf8Key(session.Material.SecretKey, encrypted)
+                        ?? throw Unreadable(operation);
+        try
+        {
+            return JsonNode.Parse(decrypted);
+        }
+        catch (JsonException ex)
+        {
+            throw Unreadable(operation, ex);
+        }
+    }
+
+    private static void ThrowIfRefused(JsonObject answer, string operation)
+    {
+        if (answer["error_code"] is not { } codeNode)
+        {
+            return;
+        }
+        if (!int.TryParse(ReadText(codeNode), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int code))
+        {
+            throw Unreadable(operation);
+        }
+        if (code != 0)
+        {
+            string? message = answer["error_message"] is JsonValue value && value.GetValueKind() == JsonValueKind.String
+                ? ReadText(value)
+                : null;
+            throw new ZaloApiException(string.IsNullOrEmpty(message) ? $"{operation} failed ({code})" : message, code);
+        }
+    }
+
+    // Valid JSON can hold half a surrogate pair, such as a text cut inside an emoji, which cannot become a string.
+    private static string? ReadText(JsonNode node)
+    {
+        try
+        {
+            return node.ToString();
+        }
+        catch (InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static ZaloApiException Unreadable(string operation, Exception? cause = null)
+    {
+        string message = $"The answer to {operation} could not be read; its outcome is unknown";
+        return cause is null ? new ZaloApiException(message) : new ZaloApiException(message, cause);
     }
 
     public static async Task<IReadOnlyList<ZaloFriendInfo>> GetAllFriendsAsync(
@@ -246,15 +348,7 @@ internal static class FriendApis
 
         using FormUrlEncodedContent body = new([new KeyValuePair<string, string>("params", encryptedParams)]);
         using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: body, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false)
-                      ?? throw new ZaloApiException("Invalid JSON response from sendFriendRequest");
-
-        int errorCode = node["error_code"]?.GetValue<int>() ?? -1;
-        if (errorCode != 0)
-        {
-            string msg = node["error_message"]?.GetValue<string>() ?? $"Error {errorCode}";
-            throw new ZaloApiException(msg, errorCode);
-        }
+        _ = await ReadAnswerAsync(resp, session, "sendFriendRequest", ct).ConfigureAwait(false);
     }
 
     public static async Task AcceptFriendRequestAsync(
@@ -282,15 +376,7 @@ internal static class FriendApis
 
         using FormUrlEncodedContent body = new([new KeyValuePair<string, string>("params", encryptedParams)]);
         using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: body, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false)
-                      ?? throw new ZaloApiException("Invalid JSON response from acceptFriendRequest");
-
-        int errorCode = node["error_code"]?.GetValue<int>() ?? -1;
-        if (errorCode != 0)
-        {
-            string msg = node["error_message"]?.GetValue<string>() ?? $"Error {errorCode}";
-            throw new ZaloApiException(msg, errorCode);
-        }
+        _ = await ReadAnswerAsync(resp, session, "acceptFriendRequest", ct).ConfigureAwait(false);
     }
 
     public static async Task BlockUserAsync(
@@ -504,9 +590,11 @@ internal static class FriendApis
         string path = $"/api/friend/reqstatus?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("friend", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? d = DecryptDataNode(session, node);
-        if (d?["data"] is JsonObject innerData)
+        if (await ReadAnswerAsync(resp, session, "getFriendRequestStatus", ct).ConfigureAwait(false) is not JsonObject d)
+        {
+            return ZaloFriendshipStatus.Unknown;
+        }
+        if (d["data"] is JsonObject innerData)
         {
             d = innerData;
         }
@@ -527,15 +615,23 @@ internal static class FriendApis
             return false;
         }
 
-        if (IsTruthy(d?["is_friend"] ?? d?["isFriend"]))
+        JsonNode? isFriend = d["is_friend"] ?? d["isFriend"];
+        JsonNode? isRequesting = d["is_requesting"] ?? d["isRequesting"];
+        JsonNode? isRequested = d["is_requested"] ?? d["isRequested"];
+        if (isFriend is null && isRequesting is null && isRequested is null)
+        {
+            return ZaloFriendshipStatus.Unknown;
+        }
+
+        if (IsTruthy(isFriend))
         {
             return ZaloFriendshipStatus.Friend;
         }
-        if (IsTruthy(d?["is_requesting"] ?? d?["isRequesting"]))
+        if (IsTruthy(isRequesting))
         {
             return ZaloFriendshipStatus.IncomingPending;
         }
-        if (IsTruthy(d?["is_requested"] ?? d?["isRequested"]))
+        if (IsTruthy(isRequested))
         {
             return ZaloFriendshipStatus.OutgoingPending;
         }
@@ -567,13 +663,7 @@ internal static class FriendApis
             () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
             ct: ct).ConfigureAwait(false);
 
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = DecryptDataNode(session, node);
-        int errorCode = root?["error_code"]?.GetValue<int>() ?? node?["error_code"]?.GetValue<int>() ?? 0;
-        if (errorCode != 0)
-        {
-            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"RejectFriendRequest failed ({errorCode})", errorCode);
-        }
+        _ = await ReadAnswerAsync(resp, session, "rejectFriendRequest", ct).ConfigureAwait(false);
     }
 
     public static async Task UndoFriendRequestAsync(
@@ -601,13 +691,7 @@ internal static class FriendApis
             () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
             ct: ct).ConfigureAwait(false);
 
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = DecryptDataNode(session, node);
-        int errorCode = root?["error_code"]?.GetValue<int>() ?? node?["error_code"]?.GetValue<int>() ?? 0;
-        if (errorCode != 0)
-        {
-            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"UndoFriendRequest failed ({errorCode})", errorCode);
-        }
+        _ = await ReadAnswerAsync(resp, session, "undoFriendRequest", ct).ConfigureAwait(false);
     }
 
     public static async Task<IReadOnlyList<ZaloUserProfile>> GetMiniProfilesAsync(
@@ -706,13 +790,7 @@ internal static class FriendApis
             () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
             ct: ct).ConfigureAwait(false);
 
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = DecryptDataNode(session, node);
-        int errorCode = root?["error_code"]?.GetValue<int>() ?? node?["error_code"]?.GetValue<int>() ?? 0;
-        if (errorCode != 0)
-        {
-            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"RemoveFriend failed ({errorCode})", errorCode);
-        }
+        _ = await ReadAnswerAsync(resp, session, "removeFriend", ct).ConfigureAwait(false);
     }
 
     public static async Task<IReadOnlyList<ZaloFriendRequestItem>> GetSentFriendRequestsAsync(
@@ -788,9 +866,8 @@ internal static class FriendApis
         string path = $"/api/friend/recommendsv2/list?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("friend", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? data = DecryptDataNode(session, node);
-        JsonNode? target = data?["data"] ?? data;
+        JsonObject? data = await ReadAnswerAsync(resp, session, "getFriendRecommendations", ct).ConfigureAwait(false) as JsonObject;
+        JsonObject? target = data?["data"] as JsonObject ?? data;
 
         List<ZaloFriendRequestItem> results = [];
         if (target?["recommItems"] is JsonArray arr)

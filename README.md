@@ -6,6 +6,7 @@ Thư viện C# SDK hiệu năng cao cho giao thức Zalo Web Client trên nền 
 
 - **Xác thực QR Code**: Bắt đầu luồng đăng nhập QR, lấy ảnh mã QR dạng Base64 PNG và kiểm tra trạng thái xác thực.
 - **WebSocket Thời Gian Thực**: Lắng nghe tin nhắn Realtime qua WebSocket với cơ chế tự động kết nối lại (Auto-Reconnect) Exponential Backoff.
+- **Sự Kiện Kết Bạn**: `FriendEventReceived` báo lời mời kết bạn được gửi, thu hồi, từ chối, và khi hai bên trở thành hoặc thôi là bạn bè.
 - **Tương Tác Tin Nhắn**: Gửi tin nhắn cá nhân & nhóm chat, trích dẫn (Quote), thu hồi (Recall), thả cảm xúc (Reaction), gửi Sticker, tệp tin & hình ảnh.
 - **Quản Lý Nhóm & Danh Bạ**: Tạo nhóm, thêm/xóa thành viên, rời nhóm, đổi tên nhóm; tìm kiếm người dùng theo số điện thoại, quản lý lời mời kết bạn, chặn/bỏ chặn người dùng.
 - **Hỗ Trợ Proxy Đa Tài Khoản**: Gán Proxy riêng (`IWebProxy` HTTP/HTTPS/SOCKS5) cho từng tài khoản Zalo trên cùng 1 Server.
@@ -20,7 +21,7 @@ Thư viện C# SDK hiệu năng cao cho giao thức Zalo Web Client trên nền 
 | **`Zalo.Net.Contracts`** | DTOs, Record Models, Exceptions, `IZaloClient`, `ZaloConstants`, `ZaloDiagnosticsEvents`. |
 | **`Zalo.Net.Cryptography`** | Mã hóa/Giải mã AES-GCM phần cứng Native (SIMD), AES-CBC, MD5 và giải mã khung WebSocket (`WsFrameCodec`). |
 | **`Zalo.Net.Auth`** | Quản lý `CookieStore`, `ZaloHttpClient` (`SocketsHttpHandler`) và các API xác thực. |
-| **`Zalo.Net.WebSocket`** | Real-time WebSocket engine (`ZaloWsListener`) duy trì kết nối và nhận tin nhắn. |
+| **`Zalo.Net.WebSocket`** | Real-time WebSocket engine (`ZaloWsListener`) duy trì kết nối, nhận tin nhắn và sự kiện kết bạn. |
 | **`Zalo.Net`** | Client facade chính (`ZaloWebClient`) tích hợp toàn bộ các API Endpoints. |
 
 ---
@@ -42,6 +43,15 @@ ZaloSession session = await ZaloWebClient.LoginWithSessionAsync(material, Cancel
 client.MessageReceived += (sender, msg) =>
 {
     Console.WriteLine($"[{msg.DisplayName}]: {msg.Content}");
+};
+
+// Sự kiện kết bạn: lời mời đến (IsSelf = false) kèm lời chào
+client.FriendEventReceived += (sender, friendEvent) =>
+{
+    if (friendEvent is { Kind: ZaloFriendEventKind.Requested, IsSelf: false })
+    {
+        Console.WriteLine($"{friendEvent.UserId}: {friendEvent.Greeting}");
+    }
 };
 
 // 3. Gửi tin nhắn văn bản

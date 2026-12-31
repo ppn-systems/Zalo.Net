@@ -52,6 +52,9 @@ public sealed class ZaloWebClient : IZaloClient
     /// <summary>Occurs when an inbound WebSocket message is received.</summary>
     public event EventHandler<ZaloMessageEvent>? MessageReceived;
 
+    /// <inheritdoc/>
+    public event EventHandler<ZaloFriendEvent>? FriendEventReceived;
+
     /// <summary>Occurs when the session connection status changes.</summary>
     public event EventHandler<ZaloSessionStatusChanged>? StatusChanged;
 #pragma warning restore CS0067
@@ -434,6 +437,7 @@ public sealed class ZaloWebClient : IZaloClient
             status => this.StatusChanged?.Invoke(this, status))
         {
             SilenceTimeout = this.SilenceTimeout,
+            OnFriendEvent = friendEvent => this.FriendEventReceived?.Invoke(this, friendEvent),
         };
 
         string wsUrl = BuildWsUrl(session.WsUrls[0]);
@@ -605,6 +609,10 @@ public sealed class ZaloWebClient : IZaloClient
     }
 
     /// <summary>Sends a friend request to a user.</summary>
+    /// <exception cref="ZaloApiException">
+    /// Zalo refused (<see cref="ZaloApiException.Code"/> is set), or its answer could not be read (no code): the outcome is
+    /// then unknown.
+    /// </exception>
     public static async Task SendFriendRequestAsync(
         ZaloSession session, string userId, string? message = null, CancellationToken ct = default)
     {
@@ -614,7 +622,11 @@ public sealed class ZaloWebClient : IZaloClient
         await FriendApis.SendFriendRequestAsync(http, session, userId, message, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Accepts an incoming friend request from a user.</summary>
+    /// <summary>Accepts an incoming friend request from a user. The request is sent at most once.</summary>
+    /// <exception cref="ZaloApiException">
+    /// Zalo refused (<see cref="ZaloApiException.Code"/> is set), or its answer could not be read (no code): the outcome is
+    /// then unknown.
+    /// </exception>
     public static async Task AcceptFriendRequestAsync(
         ZaloSession session, string userId, CancellationToken ct = default)
     {
