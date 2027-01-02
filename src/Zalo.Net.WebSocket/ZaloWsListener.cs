@@ -3,6 +3,7 @@
 
 using System;
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Net.WebSockets;
 using System.Text;
@@ -11,6 +12,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Zalo.Net.Auth;
 using Zalo.Net.Contracts;
+using Zalo.Net.Contracts.Exceptions;
 using Zalo.Net.Cryptography;
 
 namespace Zalo.Net.WebSocket;
@@ -18,7 +20,7 @@ namespace Zalo.Net.WebSocket;
 /// <summary>
 /// Maintains a WebSocket connection to a Zalo WS endpoint and dispatches inbound events.
 /// </summary>
-public sealed class ZaloWsListener
+public sealed partial class ZaloWsListener
 {
     private readonly ZaloSession _session;
     private readonly Action<ZaloMessageEvent> _onMessage;
@@ -48,6 +50,37 @@ public sealed class ZaloWsListener
     /// <c>null</c>, the default, ignores them.
     /// </summary>
     public Action<ZaloFriendEvent>? OnFriendEvent { get; set; }
+
+    /// <summary>
+    /// Gets or sets the callback for group membership and metadata control events (controls with <c>act_type "group"</c>).
+    /// <c>null</c>, the default, ignores them.
+    /// </summary>
+    public Action<ZaloGroupEvent>? OnGroupEvent { get; set; }
+
+    /// <summary>Gets or sets the callback for recalled/undone messages.</summary>
+    public Action<ZaloUndoEvent>? OnMessageUndone { get; set; }
+
+    /// <summary>Gets or sets the callback for incoming emoji reactions (<c>cmd 610/611/612</c>).</summary>
+    public Action<ZaloReactionEvent>? OnReactionEvent { get; set; }
+
+    /// <summary>Gets or sets the callback for typing indicators (<c>cmd 602</c>).</summary>
+    public Action<ZaloTypingEvent>? OnTypingEvent { get; set; }
+
+    /// <summary>Gets or sets the callback for delivery and seen receipts (<c>cmd 502/522</c>).</summary>
+    public Action<ZaloReceiptEvent>? OnReceiptEvent { get; set; }
+
+    /// <summary>Gets or sets the callback for cross-device conversation sync controls (<c>mute</c>, <c>archived_chat</c>, 1-1 pins).</summary>
+    public Action<ZaloConversationSyncEvent>? OnConversationSyncEvent { get; set; }
+
+    /// <summary>Gets or sets the callback for mobile-to-Web/PC message sync controls (<c>transfer_sync2</c>, <c>transfer_msg</c>, <c>syncmsgmb</c>).</summary>
+    public Action<ZaloSyncControlEvent>? OnSyncEvent { get; set; }
+
+    /// <summary>Gets or sets the callback for inbound VoIP signaling controls (<c>act_type "voip"</c>).</summary>
+    public Action<ZaloVoipEvent>? OnVoipEvent { get; set; }
+
+    private readonly ConcurrentDictionary<string, (ushort Cmd, TaskCompletionSource<JsonNode?> Tcs)> _pendingWsRequests = new(StringComparer.Ordinal);
+    private ClientWebSocket? _activeSocket;
+    private int _outboundReqSeq;
 
     private const int AnsweredSyncsBeforeLimit = 3;
 
@@ -112,6 +145,7 @@ public sealed class ZaloWsListener
 
         using CancellationTokenSource pingCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         SyncAnswers answers = new();
+        _activeSocket = ws;
         Task pingTask = this.PingLoopAsync(ws, _session.PingIntervalMs, answers, pingCts.Token);
         using CancellationTokenSource silence = new();
         using CancellationTokenSource receive = CancellationTokenSource.CreateLinkedTokenSource(ct, silence.Token);
@@ -138,6 +172,8 @@ public sealed class ZaloWsListener
         }
         finally
         {
+            _activeSocket = null;
+            this.FailPendingRequests();
             await pingCts.CancelAsync().ConfigureAwait(false);
             try { await pingTask.ConfigureAwait(false); } catch { /* ignore */ }
 
@@ -165,7 +201,15 @@ public sealed class ZaloWsListener
         string ua = string.IsNullOrEmpty(_session.Material.UserAgent) ? ZaloConstants.Protocol.DefaultUserAgent : _session.Material.UserAgent;
 
         ws.Options.SetRequestHeader("User-Agent", ua);
-        ws.Options.SetRequestHeader("Cookie", this.ExtractCookieHeader());
+        CookieStore? store = this.GetCookieStore();
+        string cookieHeader = store?.GetAllCookiesHeader() is { Length: > 0 } all
+            ? all
+            : store?.GetCookieHeader("https://chat.zalo.me") ?? "";
+        ws.Options.SetRequestHeader("Cookie", cookieHeader);
+        if (store?.GetEffectiveZpwSek() is { } sek)
+        {
+            ws.Options.SetRequestHeader("zpw_sek", sek);
+        }
         ws.Options.SetRequestHeader("Origin", "https://chat.zalo.me");
         ws.Options.SetRequestHeader("Accept-Language", "vi-VN,vi;q=0.9");
 
@@ -175,24 +219,28 @@ public sealed class ZaloWsListener
         }
     }
 
-    private string ExtractCookieHeader()
+    private CookieStore? GetCookieStore()
     {
         if (string.IsNullOrEmpty(_session.Material.CookiesJson))
         {
-            return "";
+            return null;
         }
         try
         {
-            CookieStore store = CookieStore.ForMaterial(_session.Material);
-            return store.GetCookieHeader("https://chat.zalo.me");
+            return CookieStore.ForMaterial(_session.Material);
         }
-        catch { return ""; }
+        catch
+        {
+            return null;
+        }
     }
 
     internal sealed class CipherState
     {
         public string? Key;
         public byte[]? KeyBytes;
+        public int ReqSeq;
+        public readonly Dictionary<(int Cmd, byte SubCmd), (string? Cursor, int Pages)> QueueCursors = [];
     }
 
     internal readonly struct RentedArray : IDisposable
@@ -282,7 +330,10 @@ public sealed class ZaloWsListener
 
                     (_, int cmd, _) = WsFrameCodec.ParseHeader(frame.Array.AsSpan(0, frame.Length));
                     answers.Received(cmd);
-                    await this.DispatchFrameInternalAsync(frame.Array!, frame.Length, state, ct).ConfigureAwait(false);
+                    if (await this.DispatchFrameInternalAsync(ws, frame.Array!, frame.Length, state, ct).ConfigureAwait(false) is { } earlyExit)
+                    {
+                        return earlyExit;
+                    }
                 }
             }
         }
@@ -361,280 +412,7 @@ public sealed class ZaloWsListener
         return result;
     }
 
-    internal Task DispatchFrameAsync(byte[] frameBytes, CipherState state, CancellationToken ct) =>
-        this.DispatchFrameInternalAsync(frameBytes, frameBytes.Length, state, ct);
 
-    private async Task DispatchFrameInternalAsync(byte[] frameBytes, int length, CipherState state, CancellationToken ct)
-    {
-        (_, int cmd, byte subCmd) = WsFrameCodec.ParseHeader(frameBytes.AsSpan(0, length));
-        ReadOnlyMemory<byte> body = new(frameBytes, 4, length - 4);
-
-        if (Environment.GetEnvironmentVariable("ZALO_WS_DEBUG") == "1")
-        {
-            await Console.Error.WriteLineAsync($"[ws-debug] khung vào cmd={cmd} sub={subCmd} dài={body.Length}").ConfigureAwait(false);
-        }
-
-        switch (cmd)
-        {
-            case 1 when subCmd == 1:
-                state.Key = await ExtractCipherKeyAsync(body).ConfigureAwait(false);
-                state.KeyBytes = state.Key is not null ? Convert.FromBase64String(state.Key) : null;
-                break;
-
-            case 501:
-            case 510:
-            case 513:
-            case 514:
-            case 515:
-            case 534:
-            case 570:
-                try
-                {
-                    if (state.KeyBytes == null && state.Key != null)
-                    {
-                        state.KeyBytes = Convert.FromBase64String(state.Key);
-                    }
-
-                    JsonNode? payload = await WsFrameCodec.DecodeFrameBodyAsync(body, state.KeyBytes, ct).ConfigureAwait(false);
-                    if (Environment.GetEnvironmentVariable("ZALO_WS_DEBUG") == "1")
-                    {
-                        string dump = payload?.ToJsonString() ?? "(null)";
-                        await Console.Error.WriteLineAsync($"[ws-debug] cmd={cmd} payload={dump[..Math.Min(600, dump.Length)]}").ConfigureAwait(false);
-                    }
-                    if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.WebSocket.FrameDecoded))
-                    {
-                        ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.WebSocket.FrameDecoded, new { Cmd = cmd, SubCmd = subCmd, FrameLength = body.Length });
-                    }
-                    this.DispatchMessages(payload, ZaloThreadType.User);
-                }
-                catch (Exception ex)
-                {
-                    if (Environment.GetEnvironmentVariable("ZALO_WS_DEBUG") == "1")
-                    {
-                        await Console.Error.WriteLineAsync($"[ws-debug] LỖI giải mã cmd={cmd} sub={subCmd}: {ex.GetType().Name}: {ex.Message}").ConfigureAwait(false);
-                    }
-                    if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.WebSocket.FrameError))
-                    {
-                        ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.WebSocket.FrameError, new { Cmd = cmd, SubCmd = subCmd, Error = ex.Message });
-                    }
-                }
-                break;
-
-            case 521:
-            case 511:
-            case 517:
-            case 518:
-                try
-                {
-                    JsonNode? payload = await WsFrameCodec.DecodeFrameBodyAsync(body, state.Key, ct).ConfigureAwait(false);
-                    if (Environment.GetEnvironmentVariable("ZALO_WS_DEBUG") == "1")
-                    {
-                        string dump = payload?.ToJsonString() ?? "(null)";
-                        await Console.Error.WriteLineAsync($"[ws-debug] cmd={cmd} payload={dump[..Math.Min(600, dump.Length)]}").ConfigureAwait(false);
-                    }
-                    if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.WebSocket.FrameDecoded))
-                    {
-                        ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.WebSocket.FrameDecoded, new { Cmd = cmd, SubCmd = subCmd, FrameLength = body.Length });
-                    }
-                    this.DispatchMessages(payload, ZaloThreadType.Group);
-                }
-                catch (Exception ex)
-                {
-                    if (Environment.GetEnvironmentVariable("ZALO_WS_DEBUG") == "1")
-                    {
-                        await Console.Error.WriteLineAsync($"[ws-debug] LỖI giải mã cmd={cmd} sub={subCmd}: {ex.GetType().Name}: {ex.Message}").ConfigureAwait(false);
-                    }
-                    if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.WebSocket.FrameError))
-                    {
-                        ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.WebSocket.FrameError, new { Cmd = cmd, SubCmd = subCmd, Error = ex.Message });
-                    }
-                }
-                break;
-
-            case 601:
-            case 602:
-            case 603:
-            case 604:
-                try
-                {
-                    JsonNode? payload = await WsFrameCodec.DecodeFrameBodyAsync(body, state.Key, ct).ConfigureAwait(false);
-                    this.DispatchControls(payload, cmd, subCmd);
-                }
-                catch (Exception ex)
-                {
-                    if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.WebSocket.FrameError))
-                    {
-                        ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.WebSocket.FrameError, new { Cmd = cmd, SubCmd = subCmd, Error = ex.Message });
-                    }
-                }
-                break;
-
-            default:
-                break;
-        }
-    }
-
-    private static string? GetStringSafe(JsonNode? node)
-    {
-        if (node is null)
-        {
-            return null;
-        }
-        if (node is JsonValue val)
-        {
-            return val.ToString();
-        }
-        return node.GetValue<string>();
-    }
-
-    private void DispatchControls(JsonNode? payload, int cmd, byte subCmd)
-    {
-        if (payload is null)
-        {
-            return;
-        }
-        JsonNode? data = payload["data"];
-        if (data?["controls"] is JsonArray controls)
-        {
-            foreach (JsonNode? control in controls)
-            {
-                try
-                {
-                    this.DispatchControl(control, cmd, subCmd);
-                }
-                catch (Exception ex)
-                {
-                    // Only the type: the message of a subscriber's exception could name a person.
-                    WriteControlError(cmd, subCmd, ex.GetType().Name);
-                }
-            }
-        }
-    }
-
-    private void DispatchControl(JsonNode? control, int cmd, byte subCmd)
-    {
-        JsonNode? content = control?["content"];
-        switch (GetStringSafe(content?["act_type"]))
-        {
-            case "file_done":
-                RegisterFileDone(content);
-                break;
-
-            case "fr" when this.OnFriendEvent is { } onFriendEvent
-                && FriendControlParser.KindOf(GetStringSafe(content?["act"])) is { } kind:
-                if (FriendControlParser.Parse(control!, kind, _session.Uid) is { } friendEvent)
-                {
-                    onFriendEvent(friendEvent);
-                }
-                else
-                {
-                    WriteControlError(cmd, subCmd, "The friend event names no other person.");
-                }
-                break;
-
-            default:
-                break;
-        }
-    }
-
-    private static void WriteControlError(int cmd, byte subCmd, string error)
-    {
-        if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.WebSocket.FrameError))
-        {
-            ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.WebSocket.FrameError, new { Cmd = cmd, SubCmd = subCmd, Error = error });
-        }
-    }
-
-    private static void RegisterFileDone(JsonNode? content)
-    {
-        string? fileId = GetStringSafe(content?["fileId"])
-                      ?? GetStringSafe(content?["file_id"])
-                      ?? GetStringSafe(content?["data"]?["fileId"]);
-
-        string? fileUrl = GetStringSafe(content?["data"]?["url"])
-                       ?? GetStringSafe(content?["fileUrl"])
-                       ?? GetStringSafe(content?["url"]);
-
-        if (!string.IsNullOrEmpty(fileId) && !string.IsNullOrEmpty(fileUrl))
-        {
-            if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.Internal.Information))
-            {
-                ZaloDiagnosticsEvents.Write(ZaloDiagnosticsEvents.Internal.Information, new { FileId = fileId, FileUrl = fileUrl });
-            }
-            ZaloFileDoneRegistry.Set(fileId, fileUrl);
-        }
-    }
-
-    private static Task<string?> ExtractCipherKeyAsync(ReadOnlyMemory<byte> body)
-    {
-        if (body.Length == 0)
-        {
-            return Task.FromResult<string?>(null);
-        }
-        string text = Encoding.UTF8.GetString(body.Span);
-        try
-        {
-            JsonNode? node = JsonNode.Parse(text);
-            string? key = node?["key"]?.GetValue<string>()
-                ?? node?["cipherKey"]?.GetValue<string>();
-            return Task.FromResult(key);
-        }
-        catch { return Task.FromResult<string?>(text.Trim()); }
-    }
-
-    private void DispatchMessages(JsonNode? payload, ZaloThreadType threadType)
-    {
-        if (payload is null)
-        {
-            return;
-        }
-
-        JsonNode? data = payload["data"] ?? payload;
-        bool dispatchedAny = false;
-
-        if (data?["msgs"] is JsonArray userMsgs)
-        {
-            dispatchedAny = true;
-            foreach (JsonNode? msg in userMsgs)
-            {
-                if (msg is null)
-                {
-                    continue;
-                }
-                ZaloMessageEvent? evt = this.ParseMessageEvent(msg, ZaloThreadType.User);
-                if (evt is not null)
-                {
-                    _onMessage(evt);
-                }
-            }
-        }
-
-        if (data?["groupMsgs"] is JsonArray groupMsgs)
-        {
-            dispatchedAny = true;
-            foreach (JsonNode? msg in groupMsgs)
-            {
-                if (msg is null)
-                {
-                    continue;
-                }
-                ZaloMessageEvent? evt = this.ParseMessageEvent(msg, ZaloThreadType.Group);
-                if (evt is not null)
-                {
-                    _onMessage(evt);
-                }
-            }
-        }
-
-        if (!dispatchedAny && data is JsonObject)
-        {
-            ZaloMessageEvent? single = this.ParseMessageEvent(data, threadType);
-            if (single is not null)
-            {
-                _onMessage(single);
-            }
-        }
-    }
 
     private static readonly byte[] s_sync510Frame = BuildFrame(510, 1, "{\"first\":true,\"lastId\":null,\"preIds\":[]}"u8);
     private static readonly byte[] s_sync511Frame = BuildFrame(511, 1, "{\"first\":true,\"lastId\":null,\"preIds\":[]}"u8);
@@ -642,6 +420,108 @@ public sealed class ZaloWsListener
         0x01, 0x02, 0x00, 0x01,
         (byte)'{', (byte)'"', (byte)'e', (byte)'v', (byte)'e', (byte)'n', (byte)'t', (byte)'I', (byte)'d', (byte)'"', (byte)':'
     ];
+
+    /// <summary>
+    /// Sends a correlated request over the active WebSocket and awaits the matching response frame.
+    /// </summary>
+    public async Task<JsonNode?> SendRequestAsync(
+        ushort cmd,
+        byte subCmd,
+        JsonNode data,
+        TimeSpan? timeout = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(data);
+        ClientWebSocket? ws = _activeSocket;
+        if (ws is null || ws.State != WebSocketState.Open)
+        {
+            throw new ZaloApiException("WebSocket listener is not connected.");
+        }
+
+        string reqId = $"req_{Interlocked.Increment(ref _outboundReqSeq)}";
+        TaskCompletionSource<JsonNode?> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pendingWsRequests[reqId] = (cmd, tcs);
+
+        JsonObject envelope = new()
+        {
+            ["data"] = data.DeepClone(),
+            ["reqId"] = reqId,
+        };
+        byte[] frame = BuildFrame(cmd, subCmd, Encoding.UTF8.GetBytes(envelope.ToJsonString()));
+
+        TimeSpan effectiveTimeout = timeout ?? TimeSpan.FromSeconds(10);
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeoutCts.CancelAfter(effectiveTimeout);
+
+        try
+        {
+            await ws.SendAsync(frame, WebSocketMessageType.Binary, endOfMessage: true, timeoutCts.Token).ConfigureAwait(false);
+            return await tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new ZaloApiException($"WebSocket request timed out (cmd {cmd})");
+        }
+        finally
+        {
+            _ = _pendingWsRequests.TryRemove(reqId, out _);
+        }
+    }
+
+    private async Task TryResolvePendingRequestAsync(ushort cmd, ReadOnlyMemory<byte> body, CipherState state, CancellationToken ct)
+    {
+        bool hasCandidate = false;
+        string? fallbackReqId = null;
+        foreach (KeyValuePair<string, (ushort Cmd, TaskCompletionSource<JsonNode?> Tcs)> kvp in _pendingWsRequests)
+        {
+            if (kvp.Value.Cmd == cmd)
+            {
+                hasCandidate = true;
+                fallbackReqId ??= kvp.Key;
+            }
+        }
+        if (!hasCandidate)
+        {
+            return;
+        }
+
+        JsonNode? decoded;
+        try
+        {
+            string raw = Encoding.UTF8.GetString(body.Span);
+            JsonNode? outer = JsonNode.Parse(raw);
+            if (outer?["data"] is JsonValue dv && dv.GetValueKind() == System.Text.Json.JsonValueKind.String && outer["encrypt"] is not null)
+            {
+                decoded = await WsFrameCodec.DecodeFrameBodyAsync(body, state.KeyBytes ?? (state.Key is not null ? Convert.FromBase64String(state.Key) : null), ct).ConfigureAwait(false);
+            }
+            else
+            {
+                decoded = outer;
+            }
+        }
+        catch
+        {
+            return;
+        }
+
+        JsonNode? inner = decoded?["data"] ?? decoded;
+        string? reqId = GetStringOrValue(inner?["reqId"]) ?? GetStringOrValue(decoded?["reqId"]) ?? fallbackReqId;
+        if (reqId is not null && _pendingWsRequests.TryRemove(reqId, out (ushort Cmd, TaskCompletionSource<JsonNode?> Tcs) entry))
+        {
+            _ = entry.Tcs.TrySetResult(decoded);
+        }
+    }
+
+    private void FailPendingRequests()
+    {
+        foreach (string key in _pendingWsRequests.Keys)
+        {
+            if (_pendingWsRequests.TryRemove(key, out (ushort Cmd, TaskCompletionSource<JsonNode?> Tcs) entry))
+            {
+                _ = entry.Tcs.TrySetException(new ZaloApiException($"Connection closed before response arrived (cmd {entry.Cmd})"));
+            }
+        }
+    }
 
     private static byte[] BuildFrame(ushort cmd, byte subCmd, ReadOnlySpan<byte> utf8Body)
     {
@@ -691,79 +571,7 @@ public sealed class ZaloWsListener
         return uidFrom == "0" || (!string.IsNullOrEmpty(sessionUid) && uidFrom == sessionUid);
     }
 
-    private ZaloMessageEvent? ParseMessageEvent(JsonNode msg, ZaloThreadType threadType)
-    {
-        string? msgId = GetStringOrValue(msg["msgId"]);
-        string? cliMsgId = GetStringOrValue(msg["cliMsgId"]);
-        if (string.IsNullOrEmpty(msgId))
-        {
-            return null;
-        }
 
-        string uidFrom = msg["uidFrom"]?.GetValue<string>() ?? "";
-        string idTo = msg["idTo"]?.GetValue<string>() ?? msg["toUid"]?.GetValue<string>() ?? "";
-
-        string threadId = threadType == ZaloThreadType.Group
-            ? (msg["threadId"]?.GetValue<string>() ?? idTo)
-            : (string.IsNullOrEmpty(uidFrom) || uidFrom == "0" || uidFrom == _session.Uid ? idTo : uidFrom);
-
-        bool isSelf = ParseIsSelf(msg["isSelf"], uidFrom, _session.Uid);
-
-        string msgType = msg["msgType"]?.GetValue<string>() ?? "";
-        JsonNode? content = msg["content"];
-        List<ZaloAttachment>? attachments = null;
-
-        if (content is JsonObject contentObj &&
-            (msgType == "chat.photo" || msgType == "chat.gif" || msgType == "chat.video.msg" || msgType == "share.file" || msgType == "chat.voice"))
-        {
-            string? url = contentObj["href"]?.GetValue<string>() ?? contentObj["url"]?.GetValue<string>() ?? contentObj["thumb"]?.GetValue<string>();
-            if (!string.IsNullOrEmpty(url))
-            {
-                string fileName = contentObj["title"]?.GetValue<string>() ?? contentObj["description"]?.GetValue<string>() ?? "attachment";
-                attachments = [new ZaloAttachment(url, fileName, msgType)];
-            }
-        }
-
-        List<string>? mentionedUids = null;
-        bool isMentionAll = false;
-        JsonNode? mentionsNode = msg["mentions"] ?? msg["meta"]?["mentionsList"];
-        if (mentionsNode is JsonArray mentionsArr && mentionsArr.Count > 0)
-        {
-            mentionedUids = new List<string>(mentionsArr.Count);
-            foreach (JsonNode? m in mentionsArr)
-            {
-                string? mUid = GetStringOrValue(m?["uid"]);
-                if (!string.IsNullOrWhiteSpace(mUid))
-                {
-                    if (mUid == ZaloConstants.Protocol.MentionAllUid)
-                    {
-                        isMentionAll = true;
-                    }
-                    if (!mentionedUids.Contains(mUid))
-                    {
-                        mentionedUids.Add(mUid);
-                    }
-                }
-            }
-        }
-
-        return new ZaloMessageEvent(
-            MsgId: msgId,
-            CliMsgId: cliMsgId ?? "",
-            MsgType: msgType,
-            UidFrom: uidFrom,
-            IdTo: idTo,
-            DisplayName: msg["dName"]?.GetValue<string>() ?? "",
-            ThreadId: threadId,
-            ThreadType: threadType,
-            TimestampMs: GetStringOrValue(msg["ts"]) ?? "",
-            Content: content,
-            Attachments: attachments,
-            IsSelf: isSelf,
-            RawJson: msg.ToJsonString(),
-            MentionedUids: mentionedUids,
-            IsMentionAll: isMentionAll);
-    }
 
     private async Task PingLoopAsync(ClientWebSocket ws, int intervalMs, SyncAnswers answers, CancellationToken ct)
     {

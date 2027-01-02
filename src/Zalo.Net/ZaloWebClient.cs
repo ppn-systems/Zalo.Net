@@ -16,15 +16,17 @@ using Zalo.Net.WebSocket;
 
 namespace Zalo.Net;
 
-/// <summary>
-/// Primary client facade for Zalo Web API interactions, authentication flows, and real-time WebSocket messaging.
-/// </summary>
-public sealed class ZaloWebClient : IZaloClient
+public sealed partial class ZaloWebClient : IZaloClient
 {
     private readonly System.Net.IWebProxy? _proxy;
+
     private readonly System.Net.Http.HttpMessageHandler? _handler;
+
     private readonly Dictionary<Guid, QrSession> _qrSessions = [];
+
     private readonly Lock _lock = new();
+
+    private volatile ZaloWsListener? _activeListener;
 
     /// <summary>
     /// Gets the configured proxy instance for this client, if assigned.
@@ -53,10 +55,26 @@ public sealed class ZaloWebClient : IZaloClient
     public event EventHandler<ZaloMessageEvent>? MessageReceived;
 
     /// <inheritdoc/>
-    public event EventHandler<ZaloFriendEvent>? FriendEventReceived;
+    public event EventHandler<ZaloUndoEvent>? MessageUndone;
+
+    /// <inheritdoc/>
+    public event EventHandler<ZaloReactionEvent>? ReactionReceived;
+
+    /// <inheritdoc/>
+    public event EventHandler<ZaloTypingEvent>? TypingReceived;
+
+    /// <inheritdoc/>
+    public event EventHandler<ZaloReceiptEvent>? ReceiptReceived;
+
+    /// <inheritdoc/>
+    public event EventHandler<ZaloConversationSyncEvent>? ConversationSyncReceived;
+
+    /// <inheritdoc/>
+    public event EventHandler<ZaloSyncControlEvent>? SyncEventReceived;
 
     /// <summary>Occurs when the session connection status changes.</summary>
     public event EventHandler<ZaloSessionStatusChanged>? StatusChanged;
+
 #pragma warning restore CS0067
 
     /// <summary>Starts QR login flow.</summary>
@@ -64,22 +82,22 @@ public sealed class ZaloWebClient : IZaloClient
     {
         string ua = ZaloConstants.Protocol.DefaultUserAgent;
         ZaloHttpClient http = _handler is null ? new(ua, proxy: _proxy) : ZaloHttpClient.CreateWithHandler(ua, _handler);
+        string imei = Hashing.GenerateImei(ua);
 
-        string code, image;
-        string version;
+        string loginVersion;
+        JsonNode qrData;
         try
         {
-            version = await LoginQrApis.LoadLoginPageAsync(http, ct).ConfigureAwait(false);
-
-            await LoginQrApis.GetLoginInfoAsync(http, version, ct).ConfigureAwait(false);
-            await LoginQrApis.VerifyClientAsync(http, version, ct).ConfigureAwait(false);
-
-            JsonNode qrData = await LoginQrApis.GenerateQrAsync(http, version, ct).ConfigureAwait(false);
-
-            code = qrData["code"]?.GetValue<string>()
-                         ?? throw new ZaloApiException("QR response missing 'code'");
-            image = qrData["image"]?.GetValue<string>()
-                         ?? throw new ZaloApiException("QR response missing 'image'");
+            loginVersion = await LoginQrApis.LoadLoginPageAsync(http, ct).ConfigureAwait(false);
+            try
+            {
+                await LoginQrApis.GetLoginInfoAsync(http, loginVersion, ct).ConfigureAwait(false);
+            }
+            catch (Exception) when (!ct.IsCancellationRequested)
+            {
+                // Pre-QR logininfo warm-up is optional.
+            }
+            qrData = await LoginQrApis.GenerateQrAsync(http, loginVersion, ct).ConfigureAwait(false);
         }
         catch
         {
@@ -87,12 +105,13 @@ public sealed class ZaloWebClient : IZaloClient
             throw;
         }
 
-        image = image.Replace("data:image/png;base64,", "", StringComparison.Ordinal);
+        string code = ReadNodeString(qrData["code"]) ?? throw new ZaloApiException("QR response missing 'code'");
+        string image = StripDataUriPrefix(ReadNodeString(qrData["image"]) ?? string.Empty);
 
         Guid sessionId = Guid.NewGuid();
         DateTimeOffset expiresAt = DateTimeOffset.UtcNow.AddSeconds(100);
 
-        QrSession qrSession = new(http, version, code, ua, expiresAt, sessionId);
+        QrSession qrSession = new(http, loginVersion, code, image, imei, ua, expiresAt, sessionId);
         lock (_lock)
         {
             _qrSessions[sessionId] = qrSession;
@@ -101,39 +120,6 @@ public sealed class ZaloWebClient : IZaloClient
         _ = Task.Run(() => this.RunQrLoginFlowAsync(sessionId, qrSession.Cts.Token), CancellationToken.None);
 
         return new ZaloQrSession(sessionId, image, code, expiresAt);
-    }
-
-    /// <summary>Polls QR login status.</summary>
-    public Task<ZaloLoginState> PollQrStatusAsync(Guid sessionId, CancellationToken ct = default)
-    {
-        if (ct.IsCancellationRequested)
-        {
-            return Task.FromCanceled<ZaloLoginState>(ct);
-        }
-
-        return this.PollLoginAsync(sessionId);
-    }
-
-    /// <summary>Polls QR login status.</summary>
-    public Task<ZaloLoginState> PollLoginAsync(Guid sessionId)
-    {
-        lock (_lock)
-        {
-            if (!_qrSessions.TryGetValue(sessionId, out QrSession? session))
-            {
-                return Task.FromResult(new ZaloLoginState(sessionId, ZaloLoginStatus.NotFound));
-            }
-
-            bool isTerminal = session.CurrentState.Status is ZaloLoginStatus.Connected
-                or ZaloLoginStatus.Failed or ZaloLoginStatus.Declined or ZaloLoginStatus.Expired;
-
-            if (!isTerminal && DateTimeOffset.UtcNow >= session.ConfirmExpiresAt)
-            {
-                session.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Expired);
-            }
-
-            return Task.FromResult(session.CurrentState);
-        }
     }
 
     private async Task RunQrLoginFlowAsync(Guid sessionId, CancellationToken sessionCt)
@@ -149,18 +135,19 @@ public sealed class ZaloWebClient : IZaloClient
 
         string? displayName = null;
         string? avatar = null;
+        string currentCode = session.Code;
         ZaloLoginStep step = ZaloLoginStep.Scan;
 
         try
         {
             while (!sessionCt.IsCancellationRequested && DateTimeOffset.UtcNow < session.ExpiresAt)
             {
-                JsonNode? scanResult = null;
+                JsonNode? scanResult;
                 try
                 {
-                    scanResult = await LoginQrApis.WaitingScanAsync(session.Http, session.Version, session.Code, sessionCt).ConfigureAwait(false);
+                    scanResult = await LoginQrApis.WaitingScanOnceAsync(session.Http, session.LoginVersion, currentCode, sessionCt).ConfigureAwait(false);
                 }
-                catch (ZaloApiException ex) when (ex.Message.Contains("429", StringComparison.Ordinal))
+                catch (ZaloApiException ex) when (ex.HttpStatus == 429 || ex.Message.Contains("429", StringComparison.Ordinal))
                 {
                     await Task.Delay(4000, sessionCt).ConfigureAwait(false);
                     continue;
@@ -177,36 +164,83 @@ public sealed class ZaloWebClient : IZaloClient
                     continue;
                 }
 
-                int errorCode = scanResult["error_code"]?.GetValue<int>() ?? -1;
+                int errorCode = TryReadInt(scanResult["error_code"]) ?? -1;
                 if (errorCode == -13)
                 {
                     lock (_lock) { session.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Declined); }
                     return;
                 }
-                if (errorCode == 8)
+                if (errorCode == -14)
                 {
-                    await Task.Delay(1000, sessionCt).ConfigureAwait(false);
+                    lock (_lock) { session.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Expired); }
+                    return;
+                }
+                if (errorCode == 8 || (errorCode == 0 && scanResult["data"] is null))
+                {
+                    await Task.Delay(800, sessionCt).ConfigureAwait(false);
                     continue;
                 }
                 if (errorCode != 0)
                 {
-                    await Task.Delay(3000, sessionCt).ConfigureAwait(false);
+                    lock (_lock)
+                    {
+                        session.CurrentState = new ZaloLoginState(
+                            sessionId, ZaloLoginStatus.Failed, displayName, avatar,
+                            $"QR scan failed with error_code {errorCode}",
+                            new ZaloLoginFailure(ZaloLoginStep.Scan, errorCode));
+                    }
+                    return;
+                }
+
+                JsonNode? scanData = scanResult["data"];
+                int? scanStatus = TryReadInt(scanData?["status"]);
+                if (scanStatus == 5)
+                {
+                    lock (_lock)
+                    {
+                        session.CurrentState = new ZaloLoginState(
+                            sessionId, ZaloLoginStatus.Failed, displayName, avatar,
+                            "QR scan rejected (status 5)",
+                            new ZaloLoginFailure(ZaloLoginStep.Scan, 5));
+                    }
+                    return;
+                }
+                if (scanStatus == 4)
+                {
+                    string? nextCode = ReadNodeString(scanData?["code"]);
+                    string nextImage = StripDataUriPrefix(ReadNodeString(scanData?["image"]) ?? string.Empty);
+                    if (string.IsNullOrWhiteSpace(nextCode))
+                    {
+                        lock (_lock)
+                        {
+                            session.CurrentState = new ZaloLoginState(
+                                sessionId, ZaloLoginStatus.Failed, displayName, avatar,
+                                "Second QR scan requested without a new code",
+                                new ZaloLoginFailure(ZaloLoginStep.Scan, 4));
+                        }
+                        return;
+                    }
+
+                    currentCode = nextCode;
+                    DateTimeOffset nextExpiry = DateTimeOffset.UtcNow.AddSeconds(100);
+                    lock (_lock)
+                    {
+                        session.ExpiresAt = nextExpiry;
+                        session.ConfirmExpiresAt = nextExpiry;
+                        session.CurrentState = new ZaloLoginState(
+                            sessionId, ZaloLoginStatus.Pending, QrImageBase64: nextImage, QrCode: nextCode);
+                    }
                     continue;
                 }
 
-                displayName = scanResult["data"]?["displayName"]?.GetValue<string>();
-                avatar = scanResult["data"]?["avatar"]?.GetValue<string>();
+                displayName = ReadNodeString(scanData?["display_name"]) ?? ReadNodeString(scanData?["displayName"]);
+                avatar = ReadNodeString(scanData?["avatar"]);
                 lock (_lock)
                 {
                     session.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Scanned, displayName, avatar);
-                    // Confirming on the phone can happen well after the 100s QR image itself would
+                    // Confirming on the phone can happen well after the QR image itself would
                     // expire; give the user a fresh window to confirm once the scan is seen.
-                    session.ConfirmExpiresAt = DateTimeOffset.UtcNow.AddSeconds(60);
-                }
-
-                if (scanResult["data"]?["confirmed"]?.GetValue<bool>() == true)
-                {
-                    break;
+                    session.ConfirmExpiresAt = DateTimeOffset.UtcNow.AddSeconds(100);
                 }
 
                 break;
@@ -221,12 +255,12 @@ public sealed class ZaloWebClient : IZaloClient
             step = ZaloLoginStep.Confirm;
             while (!sessionCt.IsCancellationRequested && DateTimeOffset.UtcNow < session.ConfirmExpiresAt)
             {
-                JsonNode? confirmResult = null;
+                JsonNode? confirmResult;
                 try
                 {
-                    confirmResult = await LoginQrApis.WaitingConfirmAsync(session.Http, session.Version, session.Code, sessionCt).ConfigureAwait(false);
+                    confirmResult = await LoginQrApis.WaitingConfirmOnceAsync(session.Http, session.LoginVersion, currentCode, sessionCt).ConfigureAwait(false);
                 }
-                catch (ZaloApiException ex) when (ex.Message.Contains("429", StringComparison.Ordinal))
+                catch (ZaloApiException ex) when (ex.HttpStatus == 429 || ex.Message.Contains("429", StringComparison.Ordinal))
                 {
                     await Task.Delay(4000, sessionCt).ConfigureAwait(false);
                     continue;
@@ -243,15 +277,20 @@ public sealed class ZaloWebClient : IZaloClient
                     continue;
                 }
 
-                int errorCode = confirmResult["error_code"]?.GetValue<int>() ?? -1;
+                int errorCode = TryReadInt(confirmResult["error_code"]) ?? -1;
                 if (errorCode == -13)
                 {
                     lock (_lock) { session.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Declined); }
                     return;
                 }
+                if (errorCode == -14)
+                {
+                    lock (_lock) { session.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Expired); }
+                    return;
+                }
                 if (errorCode == 8)
                 {
-                    await Task.Delay(1000, sessionCt).ConfigureAwait(false);
+                    await Task.Delay(800, sessionCt).ConfigureAwait(false);
                     continue;
                 }
                 if (errorCode != 0)
@@ -266,44 +305,89 @@ public sealed class ZaloWebClient : IZaloClient
                 }
 
                 step = ZaloLoginStep.CheckSession;
-                await LoginQrApis.CheckSessionAsync(session.Http, sessionCt).ConfigureAwait(false);
+                string? checkSessionUrl = ReadNodeString(confirmResult["data"]?["url"]);
+                await LoginQrApis.CheckSessionAsync(session.Http, checkSessionUrl, sessionCt).ConfigureAwait(false);
 
-                // The profile only improves the name and picture; the uid also comes with the confirmation and the login.
-                JsonNode? userInfo = await TryOptionalAsync(LoginQrApis.GetUserInfoAsync(session.Http, sessionCt), sessionCt).ConfigureAwait(false);
-                JsonNode? userData = userInfo?["data"] ?? userInfo;
-                string uid = userData?["uid"]?.ToString()
-                               ?? confirmResult["data"]?["userId"]?.ToString()
-                               ?? "";
-
-                displayName = userData?["info"]?["name"]?.GetValue<string>()
-                           ?? userData?["displayName"]?.GetValue<string>()
-                           ?? displayName
-                           ?? "";
-                avatar = userData?["info"]?["avatar"]?.GetValue<string>()
-                      ?? userData?["avatar"]?.GetValue<string>()
-                      ?? avatar;
-
-                string imei = Hashing.GenerateImei(session.UserAgent);
-                ParamsEncryptor encryptor = new(ZaloConstants.Protocol.ApiType, imei, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-                string enk = encryptor.GetEncryptKey();
-
-                step = ZaloLoginStep.LoginInfo;
-                JsonNode? loginData = await LoginApis.GetLoginInfoAsync(session.Http, imei, "vi", enk, sessionCt).ConfigureAwait(false);
-                _ = await TryOptionalAsync(LoginApis.GetServerInfoAsync(session.Http, imei, sessionCt), sessionCt).ConfigureAwait(false);
-
-                if (string.IsNullOrWhiteSpace(uid))
+                JsonNode? jrUser = await TryOptionalAsync(LoginQrApis.GetUserInfoAsync(session.Http, sessionCt), sessionCt).ConfigureAwait(false);
+                if (jrUser?["data"]?["info"] is JsonObject jrInfo)
                 {
-                    uid = loginData?["uid"]?.ToString()
-                       ?? loginData?["userId"]?.ToString()
-                       ?? loginData?["send2me_id"]?.ToString()
-                       ?? "";
+                    displayName ??= ReadNodeString(jrInfo["name"]);
+                    avatar ??= ReadNodeString(jrInfo["avatar"]);
                 }
 
-                string secretKey = loginData?["zpw_enk"]?.GetValue<string>()
+                if (LoginQrApis.ExtractZpwSek(confirmResult) is { } sek)
+                {
+                    session.Http.Cookies.SeedZpwSek(sek);
+                }
+                else if (session.Http.Cookies.GetEffectiveZpwSek() is { } existingSek)
+                {
+                    session.Http.Cookies.SeedZpwSek(existingSek);
+                }
+
+                step = ZaloLoginStep.LoginInfo;
+                (int ApiType, int ApiVersion)? detected = await TryOptionalValueAsync(
+                    LoginApis.DetectWebApiVersionAsync(session.Http, sessionCt), sessionCt).ConfigureAwait(false);
+                int apiType = detected?.ApiType ?? ZaloConstants.Protocol.ApiType;
+                int apiVer = detected?.ApiVersion ?? ZaloConstants.Protocol.ApiVersion;
+
+                int spMtn = -1;
+                int bkt = -1;
+                JsonNode? preSrv = await TryOptionalAsync(
+                    LoginApis.GetServerInfoAsync(session.Http, session.Imei, -1, -1, null, null, apiType, apiVer, sessionCt),
+                    sessionCt).ConfigureAwait(false);
+                JsonNode? drConfig = (preSrv?["setttings"] ?? preSrv?["settings"])?["features"]?["dr_config"];
+                if (drConfig is not null)
+                {
+                    spMtn = TryReadInt(drConfig["supportMaintenance"]) ?? -1;
+                    bkt = TryReadInt(drConfig["bucketId"]) ?? -1;
+                }
+
+                ParamsEncryptor encryptor = new(apiType, session.Imei, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                string enk = encryptor.GetEncryptKey();
+
+                JsonNode? loginData = await LoginApis.GetLoginInfoAsync(
+                    session.Http, session.Imei, "vi", enk, apiType, apiVer, sessionCt).ConfigureAwait(false);
+                _ = await TryOptionalAsync(
+                    LoginApis.GetServerInfoAsync(session.Http, session.Imei, spMtn, bkt, "null", null, apiType, apiVer, sessionCt),
+                    sessionCt).ConfigureAwait(false);
+
+                string uid = ReadUid(loginData)
+                          ?? ReadUid(confirmResult["data"])
+                          ?? "";
+
+                string secretKey = ReadNodeString(loginData?["zpw_enk"])
                                  ?? throw new ZaloApiException("Missing zpw_enk in login response");
 
+                displayName ??= ReadNodeString(loginData?["account"]?["display_name"])
+                             ?? ReadNodeString(loginData?["display_name"])
+                             ?? ReadNodeString(loginData?["settings"]?["profile"]?["name"])
+                             ?? "";
+                avatar ??= ReadNodeString(loginData?["account"]?["avatar"])
+                        ?? ReadNodeString(loginData?["avatar"]);
+
                 string cookiesJson = session.Http.Cookies.ToJson();
-                ZaloSessionMaterial material = new(cookiesJson, secretKey, imei, uid, session.UserAgent);
+                ZaloSessionMaterial material = new(cookiesJson, secretKey, session.Imei, uid, session.UserAgent);
+
+                if ((string.IsNullOrWhiteSpace(displayName) || string.IsNullOrWhiteSpace(avatar)) && !string.IsNullOrWhiteSpace(uid))
+                {
+                    try
+                    {
+                        ZaloSession tempSession = new(material, uid, ExtractWsUrls(loginData), ExtractServiceMap(loginData), 20_000, _proxy);
+                        (_, string pName, string? pAvatar) = await MessageApis.GetUserInfoAsync(session.Http, tempSession, uid, sessionCt).ConfigureAwait(false);
+                        if (string.IsNullOrWhiteSpace(displayName) && !string.IsNullOrWhiteSpace(pName))
+                        {
+                            displayName = pName;
+                        }
+                        if (string.IsNullOrWhiteSpace(avatar) && !string.IsNullOrWhiteSpace(pAvatar))
+                        {
+                            avatar = pAvatar;
+                        }
+                    }
+                    catch (Exception) when (!sessionCt.IsCancellationRequested)
+                    {
+                        // Optional profile enrichment must never fail a confirmed login.
+                    }
+                }
 
                 lock (_lock)
                 {
@@ -330,6 +414,47 @@ public sealed class ZaloWebClient : IZaloClient
             const string safeMessage = "QR login failed due to an internal error.";
             lock (_lock) { session.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Failed, displayName, avatar, safeMessage, FailureOf(step, ex)); }
             this.StatusChanged?.Invoke(this, new ZaloSessionStatusChanged("", ZaloConnectionStatus.SessionExpired, safeMessage));
+        }
+    }
+
+    private static string StripDataUriPrefix(string image)
+    {
+        const string prefix = "data:image/png;base64,";
+        return image.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
+            ? image[prefix.Length..].Trim()
+            : image.Trim();
+    }
+
+    private static int? TryReadInt(JsonNode? node)
+    {
+        if (node is not JsonValue val)
+        {
+            return null;
+        }
+        if (val.TryGetValue(out int i))
+        {
+            return i;
+        }
+        if (val.TryGetValue(out long l) && l is >= int.MinValue and <= int.MaxValue)
+        {
+            return (int)l;
+        }
+        if (val.TryGetValue(out string? s) && int.TryParse(s, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsed))
+        {
+            return parsed;
+        }
+        return null;
+    }
+
+    private static async Task<T?> TryOptionalValueAsync<T>(Task<T?> read, CancellationToken ct) where T : struct
+    {
+        try
+        {
+            return await read.ConfigureAwait(false);
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return null;
         }
     }
 
@@ -383,18 +508,28 @@ public sealed class ZaloWebClient : IZaloClient
         ArgumentNullException.ThrowIfNull(material);
 
         CookieStore cookies = CookieStore.ForMaterial(material);
+        if (cookies.GetEffectiveZpwSek() is { } existingSek)
+        {
+            cookies.SeedZpwSek(existingSek);
+        }
         using ZaloHttpClient http = new(material.UserAgent, cookies, proxy);
 
         JsonNode? loginData = await LoginApis.GetLoginInfoAsync(http, material.Imei, material.Language, material.SecretKey, ct).ConfigureAwait(false);
         _ = await TryOptionalAsync(LoginApis.GetServerInfoAsync(http, material.Imei, ct), ct).ConfigureAwait(false);
 
-        string uid = loginData?["uid"]?.ToString()
-                  ?? loginData?["userId"]?.ToString()
-                  ?? loginData?["send2me_id"]?.ToString()
-                  ?? material.Uid;
-        string secretKey = loginData?["zpw_enk"]?.GetValue<string>() ?? material.SecretKey;
+        string uid = ReadUid(loginData) ?? material.Uid;
+        string secretKey = ReadNodeString(loginData?["zpw_enk"]) ?? material.SecretKey;
         string[] wsUrls = ExtractWsUrls(loginData);
         IReadOnlyDictionary<string, string[]> svcMap = ExtractServiceMap(loginData);
+        string updatedCookiesJson = cookies.ToJson();
+
+        ZaloSessionMaterial updatedMaterial = material with
+        {
+            SecretKey = secretKey,
+            Uid = uid,
+            CookiesJson = updatedCookiesJson,
+        };
+        CookieStore.BindMaterial(updatedMaterial, cookies);
 
         if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.Auth.SessionLoaded))
         {
@@ -402,17 +537,22 @@ public sealed class ZaloWebClient : IZaloClient
         }
 
         return new ZaloSession(
-            material with { SecretKey = secretKey, Uid = uid },
+            updatedMaterial,
             uid, wsUrls, svcMap,
             PingIntervalMs: 20_000,
             Proxy: proxy);
     }
 
-    private static string BuildWsUrl(string baseUrl)
+    internal static string BuildWsUrl(string baseUrl)
     {
-        string sep = baseUrl.Contains('?', StringComparison.Ordinal) ? "&" : "?";
+        string normalized = baseUrl;
+        if (!baseUrl.Contains('?', StringComparison.Ordinal) && Uri.TryCreate(baseUrl, UriKind.Absolute, out Uri? uri) && uri.AbsolutePath == "/")
+        {
+            normalized = baseUrl.EndsWith('/') ? baseUrl : baseUrl + "/";
+        }
+        string sep = normalized.Contains('?', StringComparison.Ordinal) ? "&" : "?";
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        return $"{baseUrl}{sep}zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&t={now}";
+        return $"{normalized}{sep}zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&t={now}";
     }
 
     /// <summary>
@@ -424,6 +564,9 @@ public sealed class ZaloWebClient : IZaloClient
 
     /// <summary>Starts WebSocket listener.</summary>
     public Task StartListenerAsync(ZaloSession session, CancellationToken ct)
+        => this.StartListenerAsync(session, 0, ct);
+
+    internal Task StartListenerAsync(ZaloSession session, int endpointIndex, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(session);
 
@@ -438,154 +581,31 @@ public sealed class ZaloWebClient : IZaloClient
         {
             SilenceTimeout = this.SilenceTimeout,
             OnFriendEvent = friendEvent => this.FriendEventReceived?.Invoke(this, friendEvent),
+            OnGroupEvent = groupEvent => this.GroupEventReceived?.Invoke(this, groupEvent),
+            OnMessageUndone = undoEvent => this.MessageUndone?.Invoke(this, undoEvent),
+            OnReactionEvent = reactionEvent => this.ReactionReceived?.Invoke(this, reactionEvent),
+            OnTypingEvent = typingEvent => this.TypingReceived?.Invoke(this, typingEvent),
+            OnReceiptEvent = receiptEvent => this.ReceiptReceived?.Invoke(this, receiptEvent),
+            OnConversationSyncEvent = syncEvent => this.ConversationSyncReceived?.Invoke(this, syncEvent),
+            OnSyncEvent = syncCtrl => this.SyncEventReceived?.Invoke(this, syncCtrl),
+            OnVoipEvent = voipEvt => this.VoipEventReceived?.Invoke(this, voipEvt),
         };
 
-        string wsUrl = BuildWsUrl(session.WsUrls[0]);
-        return listener.RunAsync(wsUrl, ct).ContinueWith(_ => { }, ct, TaskContinuationOptions.None, TaskScheduler.Default);
+        _activeListener = listener;
+        string rawWsUrl = session.WsUrls[Math.Abs(endpointIndex) % session.WsUrls.Length];
+        string wsUrl = BuildWsUrl(rawWsUrl);
+        return listener.RunAsync(wsUrl, ct).ContinueWith(
+            t =>
+            {
+                _ = System.Threading.Interlocked.CompareExchange(ref _activeListener, null, listener);
+                return t.GetAwaiter().GetResult();
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
-    /// <summary>Sends a text message.</summary>
-    public static async Task<ZaloSendResult> SendTextAsync(
-        ZaloSession session, string threadId, ZaloThreadType threadType, string text, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(session);
 
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        (string msgId, string cliMsgId) = await MessageApis.SendTextAsync(http, session, threadId, threadType, text, ct).ConfigureAwait(false);
-        return new ZaloSendResult(msgId, cliMsgId);
-    }
-
-    /// <summary>Sends an image attachment message.</summary>
-    public static async Task<ZaloSendResult> SendAttachmentAsync(
-        ZaloSession session, string threadId, ZaloThreadType threadType, byte[] fileBytes, string fileName, string? caption,
-        CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        return await AttachmentApis.SendImageAttachmentAsync(http, session, threadId, threadType, fileBytes, fileName, caption, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Fetches profile information for a user.</summary>
-    public static async Task<ZaloUserProfile> GetUserInfoAsync(ZaloSession session, string userId, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        (string uid, string name, string? avatar) = await MessageApis.GetUserInfoAsync(http, session, userId, ct).ConfigureAwait(false);
-        return new ZaloUserProfile(uid, name, avatar);
-    }
-
-    /// <summary>Sends a quote/reply message.</summary>
-    public static async Task<string> SendQuoteMessageAsync(
-        ZaloSession session, string threadId, ZaloThreadType threadType, string text,
-        string quoteMsgId, string quoteCliMsgId, string quoteSenderUid, string quoteContent,
-        long quoteTs = 0,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        return await MessageApis.SendQuoteAsync(http, session, threadId, threadType, text, quoteMsgId, quoteCliMsgId, quoteSenderUid, quoteContent, quoteTs, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Recalls/undos a previously sent message.</summary>
-    public static async Task UndoMessageAsync(
-        ZaloSession session, string threadId, string msgId, string cliMsgId, ZaloThreadType type,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await UndoApis.UndoMessageAsync(http, session, threadId, msgId, cliMsgId, type, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Adds a reaction (emoji) to a message.</summary>
-    public static async Task AddReactionAsync(
-        ZaloSession session, string threadId, string msgId, string cliMsgId, ZaloThreadType type,
-        ZaloReactionType reaction, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await ReactionApis.AddReactionAsync(http, session, threadId, msgId, cliMsgId, type, reaction, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Sends a Zalo sticker message.</summary>
-    public static async Task<ZaloSendResult> SendStickerAsync(
-        ZaloSession session, string threadId, int stickerId, int cateId, int stickerType, ZaloThreadType type,
-        CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        return await StickerApis.SendStickerAsync(http, session, threadId, stickerId, cateId, stickerType, type, ct).ConfigureAwait(false);
-    }
-
-    #region Group Management (Group 2)
-
-    /// <summary>Fetches all group chats the user belongs to.</summary>
-    public static async Task<IReadOnlyList<ZaloGroupInfo>> GetAllGroupsAsync(ZaloSession session, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        return await GroupApis.GetAllGroupsAsync(http, session, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Creates a new Zalo group chat.</summary>
-    public static async Task<ZaloGroupCreateResult> CreateGroupAsync(
-        ZaloSession session, string groupName, IEnumerable<string> memberIds, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        return await GroupApis.CreateGroupAsync(http, session, groupName, memberIds, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Leaves a Zalo group chat.</summary>
-    public static async Task LeaveGroupAsync(
-        ZaloSession session, string groupId, bool silent = false, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await GroupApis.LeaveGroupAsync(http, session, groupId, silent, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Adds user(s) to an existing Zalo group chat.</summary>
-    public static async Task AddUserToGroupAsync(
-        ZaloSession session, string groupId, IEnumerable<string> memberIds, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await GroupApis.AddUserToGroupAsync(http, session, groupId, memberIds, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Removes user(s) from a Zalo group chat.</summary>
-    public static async Task RemoveUserFromGroupAsync(
-        ZaloSession session, string groupId, IEnumerable<string> memberIds, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await GroupApis.RemoveUserFromGroupAsync(http, session, groupId, memberIds, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Changes the display name of a Zalo group chat.</summary>
-    public static async Task ChangeGroupNameAsync(
-        ZaloSession session, string groupId, string newName, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await GroupApis.ChangeGroupNameAsync(http, session, groupId, newName, ct).ConfigureAwait(false);
-    }
-
-    #endregion
-
-    #region Friends & Contacts Management (Group 4)
 
     /// <summary>Retrieves one page of the user's Zalo friend list. Call again with an increasing <paramref name="page"/> to fetch more.</summary>
     public static async Task<IReadOnlyList<ZaloFriendInfo>> GetAllFriendsAsync(
@@ -598,75 +618,6 @@ public sealed class ZaloWebClient : IZaloClient
         return await FriendApis.GetAllFriendsAsync(http, session, count, page, ct).ConfigureAwait(false);
     }
 
-    /// <summary>Finds a Zalo user profile by phone number.</summary>
-    public static async Task<ZaloUserProfile> FindUserByPhoneAsync(
-        ZaloSession session, string phoneNumber, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        return await FriendApis.FindUserByPhoneAsync(http, session, phoneNumber, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Sends a friend request to a user.</summary>
-    /// <exception cref="ZaloApiException">
-    /// Zalo refused (<see cref="ZaloApiException.Code"/> is set), or its answer could not be read (no code): the outcome is
-    /// then unknown.
-    /// </exception>
-    public static async Task SendFriendRequestAsync(
-        ZaloSession session, string userId, string? message = null, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await FriendApis.SendFriendRequestAsync(http, session, userId, message, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Accepts an incoming friend request from a user. The request is sent at most once.</summary>
-    /// <exception cref="ZaloApiException">
-    /// Zalo refused (<see cref="ZaloApiException.Code"/> is set), or its answer could not be read (no code): the outcome is
-    /// then unknown.
-    /// </exception>
-    public static async Task AcceptFriendRequestAsync(
-        ZaloSession session, string userId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await FriendApis.AcceptFriendRequestAsync(http, session, userId, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Blocks a user.</summary>
-    public static async Task BlockUserAsync(
-        ZaloSession session, string userId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await FriendApis.BlockUserAsync(http, session, userId, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Unblocks a user.</summary>
-    public static async Task UnblockUserAsync(
-        ZaloSession session, string userId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await FriendApis.UnblockUserAsync(http, session, userId, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Changes the display alias (nickname) of a friend for CRM contact tracking.</summary>
-    public static async Task ChangeFriendAliasAsync(
-        ZaloSession session, string userId, string alias, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await FriendApis.ChangeFriendAliasAsync(http, session, userId, alias, ct).ConfigureAwait(false);
-    }
-
-    #endregion
 
     /// <summary>Runs WebSocket listener with automatic exponential backoff reconnects and optional proxy routing.</summary>
     public async Task RunWithReconnectAsync(
@@ -678,6 +629,7 @@ public sealed class ZaloWebClient : IZaloClient
 
         TimeSpan backoff = TimeSpan.FromSeconds(2);
         const int maxBackoffSec = 60;
+        int endpointIndex = 0;
 
         while (!ct.IsCancellationRequested)
         {
@@ -721,7 +673,7 @@ public sealed class ZaloWebClient : IZaloClient
             this.StatusChanged += OnStatus;
             try
             {
-                await this.StartListenerAsync(session, ct).ConfigureAwait(false);
+                await this.StartListenerAsync(session, endpointIndex++, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return; }
             finally { this.StatusChanged -= OnStatus; }
@@ -748,7 +700,39 @@ public sealed class ZaloWebClient : IZaloClient
     }
 
     private static bool IsAuthError(ZaloApiException ex)
-        => ex.Code is 4 or 2 or -101 or -102;
+        => ex.Code is 4 or 2 or 102 or 600 or -101 or -102;
+
+    private static string? ReadNodeString(JsonNode? node)
+    {
+        if (node is not JsonValue val)
+        {
+            return null;
+        }
+        if (val.TryGetValue(out string? s))
+        {
+            return s;
+        }
+        if (val.GetValueKind() == System.Text.Json.JsonValueKind.Number)
+        {
+            return val.ToString();
+        }
+        return null;
+    }
+
+    private static string? ReadUid(JsonNode? node)
+    {
+        if (node is null)
+        {
+            return null;
+        }
+        string? candidate = ReadNodeString(node["uid"])
+                         ?? ReadNodeString(node["userId"])
+                         ?? ReadNodeString(node["account"]?["userId"])
+                         ?? ReadNodeString(node["account"]?["uid"])
+                         ?? ReadNodeString(node["dkey"])
+                         ?? ReadNodeString(node["send2me_id"]);
+        return string.IsNullOrWhiteSpace(candidate) ? null : candidate.Trim();
+    }
 
     private static string[] ExtractWsUrls(JsonNode? loginData)
     {
@@ -760,7 +744,7 @@ public sealed class ZaloWebClient : IZaloClient
 
     private static IReadOnlyDictionary<string, string[]> ExtractServiceMap(JsonNode? loginData)
     {
-        JsonNode? mapNode = loginData?["zpw_service_map_v3"];
+        JsonNode? mapNode = loginData?["zpw_service_map_v3"] ?? loginData?["zpw_service_map_new"];
         if (mapNode is not JsonObject obj)
         {
             return new Dictionary<string, string[]>();
@@ -770,7 +754,15 @@ public sealed class ZaloWebClient : IZaloClient
         {
             if (kvp.Value is JsonArray arr)
             {
-                result[kvp.Key] = [.. arr.Select(n => n?.GetValue<string>() ?? "")];
+                string[] hosts = [.. arr.Select(ReadNodeString).Where(static s => !string.IsNullOrWhiteSpace(s)).Select(static s => s!)];
+                if (hosts.Length > 0)
+                {
+                    result[kvp.Key] = hosts;
+                }
+            }
+            else if (ReadNodeString(kvp.Value) is { Length: > 0 } singleHost)
+            {
+                result[kvp.Key] = [singleHost];
             }
         }
         return result;
@@ -805,92 +797,6 @@ public sealed class ZaloWebClient : IZaloClient
             }
             _qrSessions.Clear();
         }
-    }
-
-    /// <inheritdoc/>
-    public Task SendBankCardAsync(ZaloSession session, string threadId, ZaloThreadType threadType, ZaloBankCard bankCard, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(bankCard);
-        return this.SendBankCardAsync(session, threadId, threadType, bankCard.BinBank, bankCard.AccountNumber, bankCard.AccountName, ct);
-    }
-
-    /// <inheritdoc/>
-    public async Task SendBankCardAsync(ZaloSession session, string threadId, ZaloThreadType threadType, string binBank, string accountNumber, string accountName, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await http.SendBankCardAsync(session, threadId, threadType, binBank, accountNumber, accountName, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public Task SendContactCardAsync(ZaloSession session, string threadId, ZaloThreadType threadType, ZaloContactCard contactCard, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(contactCard);
-        return this.SendContactCardAsync(session, threadId, threadType, contactCard.UserId, contactCard.PhoneNumber, contactCard.QrCodeUrl, ct);
-    }
-
-    /// <inheritdoc/>
-    public async Task SendContactCardAsync(ZaloSession session, string threadId, ZaloThreadType threadType, string userId, string? phoneNumber = null, string? qrCodeUrl = null, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await http.SendContactCardAsync(session, threadId, threadType, userId, phoneNumber, qrCodeUrl, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task JoinGroupViaLinkAsync(ZaloSession session, string inviteUrl, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await http.JoinGroupViaLinkAsync(session, inviteUrl, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task ReviewJoinRequestsAsync(ZaloSession session, string groupId, string[] memberUids, bool approve, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await http.ReviewJoinRequestsAsync(session, groupId, memberUids, approve, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task LeaveGroupSilentlyAsync(ZaloSession session, string groupId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await http.LeaveGroupSilentlyAsync(session, groupId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task KickGroupMemberAsync(ZaloSession session, string groupId, string memberUid, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await GroupApis.RemoveUserFromGroupAsync(http, session, groupId, [memberUid], ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task PromoteGroupAdminAsync(ZaloSession session, string groupId, string memberUid, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await GroupApis.PromoteGroupAdminAsync(http, session, groupId, memberUid, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task PinGroupMessageAsync(ZaloSession session, string groupId, string msgId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session);
-        await GroupApis.PinGroupMessageAsync(http, session, groupId, msgId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task SendImageAsync(ZaloSession session, string threadId, ZaloThreadType threadType, byte[] imageBytes, string fileName, string? caption = null, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        _ = await MessageApis.SendPhotoAsync(http, session, threadId, threadType, imageBytes, fileName, caption, ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -944,52 +850,12 @@ public sealed class ZaloWebClient : IZaloClient
     }
 
     /// <inheritdoc/>
-    public async Task<ZaloLinkMetadata> ParseLinkAsync(ZaloSession session, string url, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await MessageApis.ParseLinkAsync(http, session, url, ct).ConfigureAwait(false);
-    }
+    public Task SendTypingAsync(ZaloSession session, string threadId, ZaloThreadType threadType, CancellationToken ct = default)
+        => this.ExecuteWithHttpAsync(session, (http, token) => MessageApis.SendTypingAsync(http, session, threadId, threadType, token), ct);
 
     /// <inheritdoc/>
-    public async Task<ZaloSendResult> SendLinkAsync(ZaloSession session, string threadId, ZaloThreadType threadType, string url, string? message = null, ZaloLinkMetadata? metadata = null, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await MessageApis.SendLinkAsync(http, session, threadId, threadType, url, message, metadata, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task DeleteMessageForMeAsync(ZaloSession session, string threadId, ZaloThreadType threadType, string msgId, string cliMsgId, string ownerId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await UndoApis.DeleteMessageForMeAsync(http, session, threadId, threadType, msgId, cliMsgId, ownerId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloSendResult> ForwardMessageAsync(ZaloSession session, string targetThreadId, ZaloThreadType targetThreadType, string text, int? stickerId = null, int? stickerCateId = null, int stickerType = 7, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await MessageApis.ForwardMessageAsync(http, session, targetThreadId, targetThreadType, text, stickerId, stickerCateId, stickerType, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task SendTypingAsync(ZaloSession session, string threadId, ZaloThreadType threadType, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await MessageApis.SendTypingAsync(http, session, threadId, threadType, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task SendSeenV2Async(ZaloSession session, string threadId, ZaloThreadType threadType, string lastMsgId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await MessageApis.SendSeenV2Async(http, session, threadId, threadType, lastMsgId, ct).ConfigureAwait(false);
-    }
+    public Task SendSeenV2Async(ZaloSession session, string threadId, ZaloThreadType threadType, string lastMsgId, CancellationToken ct = default)
+        => this.ExecuteWithHttpAsync(session, (http, token) => MessageApis.SendSeenV2Async(http, session, threadId, threadType, lastMsgId, token), ct);
 
     /// <inheritdoc/>
     public async Task<IReadOnlyList<ZaloHistoryMessage>> GetLastMessagesAsync(ZaloSession session, string[]? threadIds = null, CancellationToken ct = default)
@@ -997,14 +863,6 @@ public sealed class ZaloWebClient : IZaloClient
         ArgumentNullException.ThrowIfNull(session);
         using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
         return await MessageApis.GetLastMessagesAsync(http, session, threadIds, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloHistoryMessage>> GetGroupHistoryAsync(ZaloSession session, string groupId, int count = 50, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await MessageApis.GetGroupHistoryAsync(http, session, groupId, count, ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -1016,502 +874,105 @@ public sealed class ZaloWebClient : IZaloClient
     }
 
     /// <inheritdoc/>
-    public async Task<IReadOnlyList<string>> GetStickerSuggestKeywordsAsync(ZaloSession session, CancellationToken ct = default)
+    public async Task<string> SendSyncV2RequestAsync(ZaloSyncV2RequestOptions options, TimeSpan? timeout = null, CancellationToken ct = default)
     {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await StickerApis.GetStickerSuggestKeywordsAsync(http, session, ct).ConfigureAwait(false);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.SyncId);
+
+        ZaloWsListener listener = _activeListener ?? throw new ZaloApiException("WebSocket listener is not active.");
+        JsonArray queriesArr = new();
+        if (options.Queries is { Count: > 0 })
+        {
+            if (options.Queries.Count >= 30)
+            {
+                throw new ZaloApiException("Sync V2 request cannot exceed 29 queries per request.");
+            }
+            foreach (ZaloSyncQuerySpec q in options.Queries)
+            {
+                queriesArr.Add((JsonNode?)new JsonObject
+                {
+                    ["partition"] = q.Partition,
+                    ["from"] = q.FromTimestampMs,
+                    ["to"] = q.ToTimestampMs,
+                    ["limit"] = q.Limit,
+                });
+            }
+        }
+        else
+        {
+            queriesArr.Add((JsonNode?)new JsonObject
+            {
+                ["partition"] = "",
+                ["from"] = 0L,
+                ["to"] = 9_007_199_254_740_991L,
+                ["limit"] = 2_147_483_647L,
+            });
+        }
+
+        JsonObject payload = new()
+        {
+            ["syncId"] = options.SyncId,
+            ["syncType"] = 0,
+            ["ek"] = options.EphemeralPublicKeyBase64,
+            ["ik"] = options.IdentityPublicKeyBase64,
+            ["toDevice"] = 0,
+            ["tempKey"] = options.TempKey ?? "",
+            ["deviceName"] = string.IsNullOrWhiteSpace(options.DeviceName) ? "Chrome - Windows" : options.DeviceName,
+            ["req"] = new JsonObject
+            {
+                ["type"] = string.IsNullOrWhiteSpace(options.RequestType) ? "conversation" : options.RequestType,
+                ["priority"] = options.Priority,
+                ["queries"] = queriesArr,
+                ["batchSize"] = options.BatchSize > 0 ? options.BatchSize : 2000,
+            },
+            ["ver"] = 1,
+            ["ussidx"] = options.SequenceIndex,
+        };
+
+        JsonNode? ack = await listener.SendRequestAsync(590, 0, payload, timeout, ct).ConfigureAwait(false);
+        int ackCode = ack?["error_code"]?.GetValue<int>() ?? ack?["data"]?["err"]?.GetValue<int>() ?? 0;
+        if (ackCode != 0)
+        {
+            throw new ZaloApiException(ack?["error_message"]?.ToString() ?? $"Sync V2 request rejected ({ackCode})", ackCode);
+        }
+        return ack?.ToJsonString() ?? "{}";
     }
 
     /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloStickerItem>> SearchStickersAsync(ZaloSession session, string keyword, CancellationToken ct = default)
+    public async Task DisposeSyncV2SessionAsync(string syncId, int reason = 1, CancellationToken ct = default)
     {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await StickerApis.SearchStickersAsync(http, session, keyword, ct).ConfigureAwait(false);
+        ArgumentException.ThrowIfNullOrWhiteSpace(syncId);
+        ZaloWsListener listener = _activeListener ?? throw new ZaloApiException("WebSocket listener is not active.");
+        JsonObject payload = new()
+        {
+            ["syncId"] = syncId,
+            ["toDevice"] = 0,
+            ["reason"] = reason,
+        };
+        _ = await listener.SendRequestAsync(591, 0, payload, TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloStickerPack>> GetStickerStorePacksAsync(ZaloSession session, CancellationToken ct = default)
+    public async Task WakeSyncV2SessionAsync(string syncId, CancellationToken ct = default)
     {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await StickerApis.GetStickerStorePacksAsync(http, session, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloStickerItem>> GetStickerPackItemsAsync(ZaloSession session, int cateId, string packName = "", CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await StickerApis.GetStickerPackItemsAsync(http, session, cateId, packName, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<string>> GetPinnedConversationsAsync(ZaloSession session, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await ConversationApis.GetPinnedConversationsAsync(http, session, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task SetPinnedConversationAsync(ZaloSession session, string threadId, ZaloThreadType threadType, bool pin, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.SetPinnedConversationAsync(http, session, threadId, threadType, pin, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloMutedConversation>> GetMutedConversationsAsync(ZaloSession session, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await ConversationApis.GetMutedConversationsAsync(http, session, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task SetMuteConversationAsync(ZaloSession session, string threadId, ZaloThreadType threadType, bool mute, long durationSeconds = -1, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.SetMuteConversationAsync(http, session, threadId, threadType, mute, durationSeconds, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloUnreadMark>> GetUnreadMarksAsync(ZaloSession session, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await ConversationApis.GetUnreadMarksAsync(http, session, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task SetUnreadMarkAsync(ZaloSession session, string threadId, ZaloThreadType threadType, bool unread, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.SetUnreadMarkAsync(http, session, threadId, threadType, unread, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task SetHiddenConversationAsync(ZaloSession session, string threadId, ZaloThreadType threadType, bool hide, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.SetHiddenConversationAsync(http, session, threadId, threadType, hide, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task DeleteConversationHistoryAsync(ZaloSession session, string threadId, ZaloThreadType threadType, string? lastCliMsgId = null, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.DeleteConversationHistoryAsync(http, session, threadId, threadType, lastCliMsgId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloOnlineStatus> GetUserLastOnlineAsync(ZaloSession session, string userId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await FriendApis.GetUserLastOnlineAsync(http, session, userId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloFriendshipStatus> GetFriendRequestStatusAsync(ZaloSession session, string targetUserId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await FriendApis.GetFriendRequestStatusAsync(http, session, targetUserId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task RejectFriendRequestAsync(ZaloSession session, string targetUserId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await FriendApis.RejectFriendRequestAsync(http, session, targetUserId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task UndoFriendRequestAsync(ZaloSession session, string targetUserId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await FriendApis.UndoFriendRequestAsync(http, session, targetUserId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloUserProfile>> GetMiniProfilesAsync(ZaloSession session, string[] userIds, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await FriendApis.GetMiniProfilesAsync(http, session, userIds, ct).ConfigureAwait(false);
-    }
-
-    // ─── Group 1: Advanced Group Admin & Invite Links ────────────────────────
-
-    /// <inheritdoc/>
-    public async Task DisperseGroupAsync(ZaloSession session, string groupId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await GroupApis.DisperseGroupAsync(http, session, groupId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task ChangeGroupOwnerAsync(ZaloSession session, string groupId, string newOwnerId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await GroupApis.ChangeGroupOwnerAsync(http, session, groupId, newOwnerId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloGroupLinkDetail> GetGroupLinkDetailAsync(ZaloSession session, string groupId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await GroupApis.GetGroupLinkDetailAsync(http, session, groupId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloGroupLinkDetail> EnableGroupLinkAsync(ZaloSession session, string groupId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await GroupApis.EnableGroupLinkAsync(http, session, groupId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task DisableGroupLinkAsync(ZaloSession session, string groupId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await GroupApis.DisableGroupLinkAsync(http, session, groupId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloGroupInfo> GetGroupLinkInfoAsync(ZaloSession session, string groupLink, int memberPage = 1, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await GroupApis.GetGroupLinkInfoAsync(http, session, groupLink, memberPage, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task UpdateGroupSettingsAsync(ZaloSession session, string groupId, ZaloGroupSettingsOptions options, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await GroupApis.UpdateGroupSettingsAsync(http, session, groupId, options, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<string>> GetPendingGroupMembersAsync(ZaloSession session, string groupId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await GroupApis.GetPendingGroupMembersAsync(http, session, groupId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<string>> GetGroupBlockedMembersAsync(ZaloSession session, string groupId, int page = 1, int count = 50, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await GroupApis.GetGroupBlockedMembersAsync(http, session, groupId, page, count, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task AddGroupBlockedMemberAsync(ZaloSession session, string groupId, string[] memberIds, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await GroupApis.AddGroupBlockedMemberAsync(http, session, groupId, memberIds, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task RemoveGroupBlockedMemberAsync(ZaloSession session, string groupId, string[] memberIds, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await GroupApis.RemoveGroupBlockedMemberAsync(http, session, groupId, memberIds, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task RemoveGroupDeputyAsync(ZaloSession session, string groupId, string[] memberIds, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await GroupApis.RemoveGroupDeputyAsync(http, session, groupId, memberIds, ct).ConfigureAwait(false);
-    }
-
-    // ─── Group 2: Group Polls, Board Notes & Official Zalo Reminders ─────────
-
-    /// <inheritdoc/>
-    public async Task<ZaloPollDetail> CreatePollAsync(ZaloSession session, string groupId, ZaloPollCreateOptions options, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await BoardApis.CreatePollAsync(http, session, groupId, options, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloPollDetail> GetPollDetailAsync(ZaloSession session, long pollId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await BoardApis.GetPollDetailAsync(http, session, pollId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloPollDetail> VotePollAsync(ZaloSession session, long pollId, long[] optionIds, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await BoardApis.VotePollAsync(http, session, pollId, optionIds, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task LockPollAsync(ZaloSession session, long pollId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await BoardApis.LockPollAsync(http, session, pollId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task SharePollAsync(ZaloSession session, long pollId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await BoardApis.SharePollAsync(http, session, pollId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloBoardItem> CreateGroupNoteAsync(ZaloSession session, string groupId, string title, bool pinToTop = false, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await BoardApis.CreateGroupNoteAsync(http, session, groupId, title, pinToTop, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloBoardItem> EditGroupNoteAsync(ZaloSession session, string groupId, string topicId, string title, bool pinToTop = false, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await BoardApis.EditGroupNoteAsync(http, session, groupId, topicId, title, pinToTop, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloBoardItem>> GetGroupBoardListAsync(ZaloSession session, string groupId, int page = 1, int count = 20, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await BoardApis.GetGroupBoardListAsync(http, session, groupId, page, count, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloReminderItem> CreateReminderAsync(ZaloSession session, string threadId, bool isGroup, ZaloReminderOptions options, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await BoardApis.CreateReminderAsync(http, session, threadId, isGroup, options, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloReminderItem> EditReminderAsync(ZaloSession session, string threadId, bool isGroup, string reminderId, ZaloReminderOptions options, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await BoardApis.EditReminderAsync(http, session, threadId, isGroup, reminderId, options, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task RemoveReminderAsync(ZaloSession session, string threadId, bool isGroup, string reminderId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await BoardApis.RemoveReminderAsync(http, session, threadId, isGroup, reminderId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloReminderItem> GetReminderAsync(ZaloSession session, string reminderId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await BoardApis.GetReminderAsync(http, session, reminderId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloReminderItem>> GetListReminderAsync(ZaloSession session, string threadId, bool isGroup, int page = 1, int count = 20, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await BoardApis.GetListReminderAsync(http, session, threadId, isGroup, page, count, ct).ConfigureAwait(false);
-    }
-
-    // ─── Group 3: Extended Friend & Alias Management ─────────────────────────
-
-    /// <inheritdoc/>
-    public async Task RemoveFriendAsync(ZaloSession session, string friendId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await FriendApis.RemoveFriendAsync(http, session, friendId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloFriendRequestItem>> GetSentFriendRequestsAsync(ZaloSession session, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await FriendApis.GetSentFriendRequestsAsync(http, session, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloFriendRequestItem>> GetFriendRecommendationsAsync(ZaloSession session, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await FriendApis.GetFriendRecommendationsAsync(http, session, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloAliasEntry>> GetAliasListAsync(ZaloSession session, int page = 1, int count = 100, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await FriendApis.GetAliasListAsync(http, session, page, count, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task RemoveFriendAliasAsync(ZaloSession session, string friendId, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await FriendApis.RemoveFriendAliasAsync(http, session, friendId, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task BlockViewFeedAsync(ZaloSession session, string userId, bool isBlocked, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await FriendApis.BlockViewFeedAsync(http, session, userId, isBlocked, ct).ConfigureAwait(false);
-    }
-
-    // ─── Group 4: Conversation Labels, Quick Messages & Auto-Delete Chat ─────
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloLabelItem>> GetLabelsAsync(ZaloSession session, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await ConversationApis.GetLabelsAsync(http, session, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloLabelItem>> UpdateLabelsAsync(ZaloSession session, IReadOnlyList<ZaloLabelItem> labels, int version = 0, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await ConversationApis.UpdateLabelsAsync(http, session, labels, version, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<IReadOnlyList<ZaloQuickMessage>> GetQuickMessagesAsync(ZaloSession session, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await ConversationApis.GetQuickMessagesAsync(http, session, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloQuickMessage> AddQuickMessageAsync(ZaloSession session, string keyword, string title, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await ConversationApis.AddQuickMessageAsync(http, session, keyword, title, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task<ZaloQuickMessage> UpdateQuickMessageAsync(ZaloSession session, int itemId, string keyword, string title, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        return await ConversationApis.UpdateQuickMessageAsync(http, session, itemId, keyword, title, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task RemoveQuickMessageAsync(ZaloSession session, int[] itemIds, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.RemoveQuickMessageAsync(http, session, itemIds, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task UpdateAutoDeleteChatAsync(ZaloSession session, string threadId, bool isGroup, long ttlMs, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.UpdateAutoDeleteChatAsync(http, session, threadId, isGroup, ttlMs, ct).ConfigureAwait(false);
-    }
-
-    // ─── Group 5: Account Profile, Settings & Hidden Conversation PIN ────────
-
-    /// <inheritdoc/>
-    public async Task UpdateProfileAsync(ZaloSession session, ZaloProfileUpdateOptions options, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.UpdateProfileAsync(http, session, options, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task UpdateSettingsAsync(ZaloSession session, string settingKey, int value, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.UpdateSettingsAsync(http, session, settingKey, value, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task UpdateActiveStatusAsync(ZaloSession session, bool isActive, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.UpdateActiveStatusAsync(http, session, isActive, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task UpdateHiddenConversPinAsync(ZaloSession session, string fourDigitPin, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.UpdateHiddenConversPinAsync(http, session, fourDigitPin, ct).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc/>
-    public async Task ResetHiddenConversPinAsync(ZaloSession session, CancellationToken ct = default)
-    {
-        ArgumentNullException.ThrowIfNull(session);
-        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
-        await ConversationApis.ResetHiddenConversPinAsync(http, session, ct).ConfigureAwait(false);
+        ArgumentException.ThrowIfNullOrWhiteSpace(syncId);
+        ZaloWsListener listener = _activeListener ?? throw new ZaloApiException("WebSocket listener is not active.");
+        JsonObject payload = new()
+        {
+            ["syncId"] = syncId,
+            ["toDevice"] = 0,
+        };
+        _ = await listener.SendRequestAsync(592, 0, payload, TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
     }
 
     private sealed class QrSession : IDisposable
     {
         public ZaloHttpClient Http { get; }
-        public string Version { get; }
+        public string LoginVersion { get; }
         public string Code { get; }
+        public string Imei { get; }
         public string UserAgent { get; }
-        public DateTimeOffset ExpiresAt { get; }
+        public DateTimeOffset ExpiresAt { get; set; }
 
         public ZaloLoginState CurrentState { get; set; }
         public ZaloSessionMaterial? Material { get; set; }
@@ -1520,15 +981,16 @@ public sealed class ZaloWebClient : IZaloClient
         /// <summary>Deadline for the confirm step, extended past <see cref="ExpiresAt"/> once the QR is scanned.</summary>
         public DateTimeOffset ConfirmExpiresAt { get; set; }
 
-        public QrSession(ZaloHttpClient http, string version, string code, string userAgent, DateTimeOffset expiresAt, Guid sessionId)
+        public QrSession(ZaloHttpClient http, string loginVersion, string code, string imageBase64, string imei, string userAgent, DateTimeOffset expiresAt, Guid sessionId)
         {
             this.Http = http;
-            this.Version = version;
+            this.LoginVersion = loginVersion;
             this.Code = code;
+            this.Imei = imei;
             this.UserAgent = userAgent;
             this.ExpiresAt = expiresAt;
             this.ConfirmExpiresAt = expiresAt;
-            this.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Pending);
+            this.CurrentState = new ZaloLoginState(sessionId, ZaloLoginStatus.Pending, QrImageBase64: imageBase64, QrCode: code);
             this.Cts = new CancellationTokenSource();
         }
 
@@ -1538,5 +1000,25 @@ public sealed class ZaloWebClient : IZaloClient
             this.Cts.Dispose();
             this.Http.Dispose();
         }
+    }
+
+    private async Task ExecuteWithHttpAsync(
+        ZaloSession session,
+        Func<ZaloHttpClient, CancellationToken, Task> action,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
+        await action(http, ct).ConfigureAwait(false);
+    }
+
+    private async Task<T> ExecuteWithHttpAsync<T>(
+        ZaloSession session,
+        Func<ZaloHttpClient, CancellationToken, Task<T>> action,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(session);
+        using ZaloHttpClient http = CreateHttpForSession(session, this.PrivacyOptions);
+        return await action(http, ct).ConfigureAwait(false);
     }
 }

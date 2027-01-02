@@ -3,10 +3,10 @@
 
 using System;
 using System.Collections.Generic;
-using System.Runtime.CompilerServices;
 using System.Globalization;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.CompilerServices;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -141,6 +141,7 @@ public sealed class ZaloHttpClient : IDisposable
         if (opts.BlockDelivered &&
             (url.Contains("/api/message/delivered", StringComparison.OrdinalIgnoreCase) ||
              url.Contains("/api/group/delivered", StringComparison.OrdinalIgnoreCase) ||
+             url.Contains("/api/e2ee/pc/t/message/delivered", StringComparison.OrdinalIgnoreCase) ||
              url.Contains("deliveredv2", StringComparison.OrdinalIgnoreCase)))
         {
             return true;
@@ -149,6 +150,8 @@ public sealed class ZaloHttpClient : IDisposable
         if (opts.BlockSeen &&
             (url.Contains("/api/message/seen", StringComparison.OrdinalIgnoreCase) ||
              url.Contains("/api/group/seen", StringComparison.OrdinalIgnoreCase) ||
+             url.Contains("/api/e2ee/pc/t/message/seen", StringComparison.OrdinalIgnoreCase) ||
+             url.Contains("/api/e2ee/pc/t/group/seen", StringComparison.OrdinalIgnoreCase) ||
              url.Contains("seenv2", StringComparison.OrdinalIgnoreCase)))
         {
             return true;
@@ -252,12 +255,18 @@ public sealed class ZaloHttpClient : IDisposable
         {
             using HttpRequestMessage req = new(method, currentUrl);
             this.AddDefaultHeaders(req, currentUrl, origin);
-            if (extraHeaders != null)
+            if (i == 0 && extraHeaders != null)
             {
                 foreach (KeyValuePair<string, string> kvp in extraHeaders)
                 {
+                    _ = req.Headers.Remove(kvp.Key);
                     _ = req.Headers.TryAddWithoutValidation(kvp.Key, kvp.Value);
                 }
+            }
+            if (i > 0)
+            {
+                _ = req.Headers.Remove("Referer");
+                _ = req.Headers.TryAddWithoutValidation("Referer", "https://id.zalo.me/");
             }
             if (body != null && method != HttpMethod.Get)
             {
@@ -321,6 +330,15 @@ public sealed class ZaloHttpClient : IDisposable
         return await JsonNode.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
     }
 
+    private static bool IsZaloHost(Uri uri)
+    {
+        string host = uri.Host;
+        return host.Equals("zalo.me", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".zalo.me", StringComparison.OrdinalIgnoreCase)
+            || host.Equals("zaloapp.com", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".zaloapp.com", StringComparison.OrdinalIgnoreCase);
+    }
+
     private void AddDefaultHeaders(HttpRequestMessage req, string currentUrl, string origin)
     {
         _ = req.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
@@ -329,8 +347,9 @@ public sealed class ZaloHttpClient : IDisposable
         _ = req.Headers.TryAddWithoutValidation("Referer", origin + "/");
         _ = req.Headers.TryAddWithoutValidation("User-Agent", _userAgent);
 
+        bool isZalo = Uri.TryCreate(currentUrl, UriKind.Absolute, out Uri? targetUri) && IsZaloHost(targetUri);
         string cookieHeader = _cookies.GetCookieHeader(currentUrl);
-        if (!string.IsNullOrEmpty(origin))
+        if (isZalo && !string.IsNullOrEmpty(origin))
         {
             string allCookies = _cookies.GetAllCookiesHeader();
             if (!string.IsNullOrEmpty(allCookies))
@@ -342,6 +361,11 @@ public sealed class ZaloHttpClient : IDisposable
         if (!string.IsNullOrEmpty(cookieHeader))
         {
             _ = req.Headers.TryAddWithoutValidation("Cookie", cookieHeader);
+        }
+
+        if (isZalo && _cookies.GetEffectiveZpwSek() is { } sek)
+        {
+            _ = req.Headers.TryAddWithoutValidation("zpw_sek", sek);
         }
     }
 

@@ -120,6 +120,34 @@ public sealed class GroupTools(ZaloSessionManager sessionManager)
         return JsonSerializer.Serialize(groups, ZaloMcpJsonContext.Default.IReadOnlyListZaloGroupInfo);
     }
 
+    [McpServerTool(Name = "zalo_get_group_info")]
+    [Description("Get detailed metadata, settings, admin IDs, and member IDs for a Zalo group chat.")]
+    public async Task<string> GetGroupInfoAsync(
+        [Description("Group chat ID (GroupId)")] string groupId,
+        [Description("Target Zalo account UID (optional, defaults to active account)")] string? accountUid = null,
+        CancellationToken ct = default)
+    {
+        ZaloSession session = this.ResolveSession(accountUid);
+        ZaloAccountContext account = this._sessionManager.GetAccount(accountUid)!;
+        ZaloGroupDetail? detail = await account.Client.GetGroupInfoAsync(session, groupId, ct).ConfigureAwait(false);
+        return detail is null
+            ? JsonSerializer.Serialize(new { error = "Group not found", group_id = groupId })
+            : JsonSerializer.Serialize(detail, ZaloMcpJsonContext.Default.ZaloGroupDetail);
+    }
+
+    [McpServerTool(Name = "zalo_get_group_members")]
+    [Description("Get all members of a Zalo group chat with display names, avatars, and roles (Owner, Deputy, Member).")]
+    public async Task<string> GetGroupMembersAsync(
+        [Description("Group chat ID (GroupId)")] string groupId,
+        [Description("Target Zalo account UID (optional, defaults to active account)")] string? accountUid = null,
+        CancellationToken ct = default)
+    {
+        ZaloSession session = this.ResolveSession(accountUid);
+        ZaloAccountContext account = this._sessionManager.GetAccount(accountUid)!;
+        IReadOnlyList<ZaloGroupMember> members = await account.Client.GetGroupMembersAsync(session, groupId, ct).ConfigureAwait(false);
+        return JsonSerializer.Serialize(members, ZaloMcpJsonContext.Default.IReadOnlyListZaloGroupMember);
+    }
+
     [McpServerTool(Name = "zalo_create_group")]
     [Description("Create a new Zalo group chat with specified member contacts.")]
     public async Task<string> CreateGroupAsync(
@@ -365,6 +393,12 @@ public sealed class GroupTools(ZaloSessionManager sessionManager)
                 long ttl = long.TryParse(parameter, out long parsedTtl) ? parsedTtl : 0;
                 await account.Client.UpdateAutoDeleteChatAsync(session, threadId, type == ZaloThreadType.Group, ttl, ct).ConfigureAwait(false);
                 break;
+            case "archive":
+                ZaloArchivedChatUpdateResult archRes = await account.Client.SetArchivedChatAsync(session, threadId, type, archive: true, 0, ct).ConfigureAwait(false);
+                return JsonSerializer.Serialize(archRes, ZaloMcpJsonContext.Default.ZaloArchivedChatUpdateResult);
+            case "unarchive":
+                ZaloArchivedChatUpdateResult unarchRes = await account.Client.SetArchivedChatAsync(session, threadId, type, archive: false, 0, ct).ConfigureAwait(false);
+                return JsonSerializer.Serialize(unarchRes, ZaloMcpJsonContext.Default.ZaloArchivedChatUpdateResult);
             default:
                 return JsonSerializer.Serialize(new { error = $"Unsupported action '{action}'." });
         }
@@ -530,6 +564,16 @@ public sealed class GroupTools(ZaloSessionManager sessionManager)
                 long sharePollId = long.Parse(targetId, System.Globalization.CultureInfo.InvariantCulture);
                 await account.Client.SharePollAsync(session, sharePollId, ct).ConfigureAwait(false);
                 return JsonSerializer.Serialize(new { status = "success", poll_id = sharePollId, action = "shared" });
+
+            case "add_option":
+                if (string.IsNullOrWhiteSpace(optionsCsv))
+                {
+                    return JsonSerializer.Serialize(new { error = "'optionsCsv' is required for 'add_option'." });
+                }
+                long addOptPollId = long.Parse(targetId, System.Globalization.CultureInfo.InvariantCulture);
+                string[] newOpts = optionsCsv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+                IReadOnlyList<ZaloPollOption> updatedOpts = await account.Client.AddPollOptionsAsync(session, addOptPollId, newOpts, null, ct).ConfigureAwait(false);
+                return JsonSerializer.Serialize(updatedOpts, ZaloMcpJsonContext.Default.IReadOnlyListZaloPollOption);
 
             default:
                 return JsonSerializer.Serialize(new { error = $"Unsupported action '{action}'." });

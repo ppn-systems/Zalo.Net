@@ -1,0 +1,724 @@
+// Copyright (c) 2026 PPN Corporation. All rights reserved.
+// Licensed under the Apache License, Version 2.0.
+
+using System;
+using System.Collections.Generic;
+using System.Net.Http;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+using Zalo.Net.Auth;
+using Zalo.Net.Contracts;
+using Zalo.Net.Contracts.Exceptions;
+using Zalo.Net.Cryptography;
+
+namespace Zalo.Net.Endpoints;
+
+internal static partial class BoardApis
+{
+    private static ZaloReminderItem ParseReminderItem(JsonNode? node, string fallbackThreadId, bool isGroup, string fallbackId = "", string fallbackTitle = "")
+    {
+        if (node is null)
+        {
+            return new ZaloReminderItem(fallbackId, fallbackThreadId, isGroup, fallbackTitle);
+        }
+
+        string id = node["reminderId"]?.ToString() ?? node["id"]?.ToString() ?? fallbackId;
+        string creatorId = node["creatorUid"]?.ToString() ?? node["creatorId"]?.ToString() ?? string.Empty;
+        string emoji = node["emoji"]?.GetValue<string>() ?? "⏰";
+        long startTime = node["startTime"]?.GetValue<long>() ?? 0;
+        long createTime = node["createTime"]?.GetValue<long>() ?? 0;
+        int repeatInt = node["repeat"]?.GetValue<int>() ?? 0;
+        ZaloReminderRepeatMode repeat = Enum.IsDefined(typeof(ZaloReminderRepeatMode), repeatInt)
+            ? (ZaloReminderRepeatMode)repeatInt
+            : ZaloReminderRepeatMode.None;
+
+        string title = fallbackTitle;
+        JsonNode? paramsNode = node["params"];
+        if (paramsNode is JsonObject pObj)
+        {
+            title = pObj["title"]?.GetValue<string>() ?? fallbackTitle;
+        }
+        else if (paramsNode is JsonValue pVal && pVal.TryGetValue(out string? pStr) && !string.IsNullOrWhiteSpace(pStr))
+        {
+            try
+            {
+                JsonNode? parsed = JsonNode.Parse(pStr);
+                title = parsed?["title"]?.GetValue<string>() ?? fallbackTitle;
+            }
+            catch
+            {
+                title = pStr;
+            }
+        }
+
+        return new ZaloReminderItem(id, fallbackThreadId, isGroup, title, creatorId, emoji, startTime, repeat, createTime);
+    }
+
+    public static async Task<ZaloReminderItem> CreateReminderAsync(
+        ZaloHttpClient http, ZaloSession session, string threadId, bool isGroup, ZaloReminderOptions options, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.Title);
+
+        string host = GetBoardHost(session);
+        string path = isGroup ? "/api/board/topic/createv2" : "/api/board/oneone/create";
+        string url = MakeUrl(host, path);
+
+        long startTime = options.StartTimeMs > 0 ? options.StartTimeMs : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string emoji = options.Emoji ?? "⏰";
+        int repeat = (int)options.Repeat;
+
+        JsonObject payload;
+        if (!isGroup)
+        {
+            JsonObject objectData = new()
+            {
+                ["toUid"] = threadId,
+                ["type"] = 0,
+                ["color"] = -16245706,
+                ["emoji"] = emoji,
+                ["startTime"] = startTime,
+                ["duration"] = -1,
+                ["params"] = new JsonObject { ["title"] = options.Title },
+                ["needPin"] = false,
+                ["repeat"] = repeat,
+                ["creatorUid"] = session.Uid,
+                ["src"] = 1
+            };
+
+            payload = new JsonObject
+            {
+                ["objectData"] = objectData.ToJsonString(),
+                ["imei"] = session.Material.Imei
+            };
+        }
+        else
+        {
+            JsonObject titleObj = new() { ["title"] = options.Title };
+            payload = new JsonObject
+            {
+                ["grid"] = threadId,
+                ["type"] = 0,
+                ["color"] = DefaultZaloBoardColor,
+                ["emoji"] = emoji,
+                ["startTime"] = startTime,
+                ["duration"] = -1,
+                ["params"] = titleObj.ToJsonString(),
+                ["repeat"] = repeat,
+                ["src"] = 1,
+                ["imei"] = session.Material.Imei,
+                ["pinAct"] = options.PinAct ? 1 : 0
+            };
+        }
+
+        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+        if (string.IsNullOrEmpty(encryptedParams))
+        {
+            throw new ZaloApiException("Failed to encrypt CreateReminder payload");
+        }
+
+        using FormUrlEncodedContent body = new([new KeyValuePair<string, string>("params", encryptedParams)]);
+        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: body, ct: ct).ConfigureAwait(false);
+        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? dataNode = DecryptDataNode(session, node) ?? node?["data"];
+
+        return ParseReminderItem(dataNode, threadId, isGroup, "", options.Title);
+    }
+
+    public static async Task<ZaloReminderItem> EditReminderAsync(
+        ZaloHttpClient http, ZaloSession session, string threadId, bool isGroup, string reminderId, ZaloReminderOptions options, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(reminderId);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.Title);
+
+        string host = GetBoardHost(session);
+        string path = isGroup ? "/api/board/topic/updatev2" : "/api/board/oneone/update";
+        string url = MakeUrl(host, path);
+
+        long startTime = options.StartTimeMs > 0 ? options.StartTimeMs : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string emoji = options.Emoji ?? "⏰";
+        int repeat = (int)options.Repeat;
+
+        JsonObject payload;
+        if (!isGroup)
+        {
+            JsonObject objectData = new()
+            {
+                ["toUid"] = threadId,
+                ["type"] = 0,
+                ["color"] = DefaultZaloBoardColor,
+                ["emoji"] = emoji,
+                ["startTime"] = startTime,
+                ["duration"] = -1,
+                ["params"] = new JsonObject { ["title"] = options.Title },
+                ["needPin"] = false,
+                ["reminderId"] = reminderId,
+                ["repeat"] = repeat
+            };
+
+            payload = new JsonObject
+            {
+                ["objectData"] = objectData.ToJsonString()
+            };
+        }
+        else
+        {
+            JsonObject titleObj = new() { ["title"] = options.Title };
+            payload = new JsonObject
+            {
+                ["grid"] = threadId,
+                ["type"] = 0,
+                ["color"] = DefaultZaloBoardColor,
+                ["emoji"] = emoji,
+                ["startTime"] = startTime,
+                ["duration"] = -1,
+                ["params"] = titleObj.ToJsonString(),
+                ["topicId"] = reminderId,
+                ["repeat"] = repeat,
+                ["imei"] = session.Material.Imei,
+                ["pinAct"] = options.PinAct ? 1 : 2
+            };
+        }
+
+        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+        if (string.IsNullOrEmpty(encryptedParams))
+        {
+            throw new ZaloApiException("Failed to encrypt EditReminder payload");
+        }
+
+        using FormUrlEncodedContent body = new([new KeyValuePair<string, string>("params", encryptedParams)]);
+        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: body, ct: ct).ConfigureAwait(false);
+        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? dataNode = DecryptDataNode(session, node) ?? node?["data"];
+
+        return ParseReminderItem(dataNode, threadId, isGroup, reminderId, options.Title);
+    }
+
+    public static async Task RemoveReminderAsync(
+        ZaloHttpClient http, ZaloSession session, string threadId, bool isGroup, string reminderId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(reminderId);
+
+        string host = GetBoardHost(session);
+        string path = isGroup ? "/api/board/topic/remove" : "/api/board/oneone/remove";
+        string url = MakeUrl(host, path);
+
+        JsonObject payload = isGroup
+            ? new JsonObject
+            {
+                ["grid"] = threadId,
+                ["topicId"] = reminderId,
+                ["imei"] = session.Material.Imei
+            }
+            : new JsonObject
+            {
+                ["uid"] = threadId,
+                ["reminderId"] = reminderId
+            };
+
+        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+        if (string.IsNullOrEmpty(encryptedParams))
+        {
+            throw new ZaloApiException("Failed to encrypt RemoveReminder payload");
+        }
+
+        using FormUrlEncodedContent body = new([new KeyValuePair<string, string>("params", encryptedParams)]);
+        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: body, ct: ct).ConfigureAwait(false);
+        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        _ = DecryptDataNode(session, node);
+    }
+
+    public static async Task<ZaloReminderItem> GetReminderAsync(
+        ZaloHttpClient http, ZaloSession session, string reminderId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(reminderId);
+
+        string host = GetBoardHost(session);
+        string url = MakeUrl(host, "/api/board/topic/getReminder");
+
+        JsonObject payload = new()
+        {
+            ["eventId"] = reminderId,
+            ["imei"] = session.Material.Imei
+        };
+
+        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+        if (string.IsNullOrEmpty(encryptedParams))
+        {
+            throw new ZaloApiException("Failed to encrypt GetReminder payload");
+        }
+
+        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
+        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? dataNode = DecryptDataNode(session, node) ?? node?["data"];
+
+        string groupId = dataNode?["groupId"]?.GetValue<string>() ?? string.Empty;
+        return ParseReminderItem(dataNode, groupId, true, reminderId);
+    }
+
+    public static async Task<IReadOnlyList<ZaloReminderItem>> GetListReminderAsync(
+        ZaloHttpClient http, ZaloSession session, string threadId, bool isGroup, int page, int count, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+
+        string host = GetBoardHost(session);
+        string path = isGroup ? "/api/board/listReminder" : "/api/board/oneone/list";
+        string url = MakeUrl(host, path);
+
+        JsonObject objectData = new()
+        {
+            [isGroup ? "group_id" : "uid"] = isGroup ? UndoApis.CleanGroupId(threadId) : threadId,
+            ["board_type"] = 1,
+            ["page"] = page > 0 ? page : 1,
+            ["count"] = count > 0 ? count : 20,
+            ["last_id"] = 0,
+            ["last_type"] = 0
+        };
+
+        JsonObject payload = new()
+        {
+            ["objectData"] = objectData.ToJsonString()
+        };
+        if (isGroup)
+        {
+            payload["imei"] = session.Material.Imei;
+        }
+
+        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+        if (string.IsNullOrEmpty(encryptedParams))
+        {
+            throw new ZaloApiException("Failed to encrypt GetListReminder payload");
+        }
+
+        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
+        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? dataNode;
+        try
+        {
+            dataNode = DecryptDataNode(session, node) ?? node?["data"];
+        }
+        catch (ZaloApiException ex) when (ex.Code is -1 or 211)
+        {
+            return [];
+        }
+
+        List<ZaloReminderItem> results = [];
+        JsonArray? arr = dataNode as JsonArray ?? (dataNode as JsonObject)?["items"] as JsonArray;
+        if (arr is not null)
+        {
+            foreach (JsonNode? item in arr)
+            {
+                if (item is not null)
+                {
+                    results.Add(ParseReminderItem(item, threadId, isGroup));
+                }
+            }
+        }
+
+        return results;
+    }
+
+    public static async Task<string> PinMessageAsync(
+        ZaloHttpClient http, ZaloSession session, string threadId, ZaloThreadType threadType, ZaloPinMessageOptions message, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        ArgumentNullException.ThrowIfNull(message);
+        ArgumentException.ThrowIfNullOrWhiteSpace(message.MsgId);
+
+        bool isGroup = threadType == ZaloThreadType.Group;
+        string cleanTarget = isGroup ? UndoApis.CleanGroupId(threadId) : threadId.Trim();
+        string senderUid = string.IsNullOrWhiteSpace(message.SenderUid) ? session.Uid : message.SenderUid.Trim();
+
+        JsonObject topicParams = new()
+        {
+            ["client_msg_id"] = string.IsNullOrWhiteSpace(message.CliMsgId) ? message.MsgId : message.CliMsgId,
+            ["global_msg_id"] = message.MsgId,
+            ["senderUid"] = senderUid,
+            ["senderName"] = message.SenderName ?? string.Empty,
+            ["title"] = string.IsNullOrWhiteSpace(message.PreviewText) ? "[Tin nhắn]" : message.PreviewText.Trim(),
+            ["msg_type"] = message.CliMsgType > 0 ? message.CliMsgType : 1,
+        };
+        string topicParamsJson = topicParams.ToJsonString();
+
+        if (isGroup)
+        {
+            string host = GetBoardHost(session);
+            JsonObject payload = new()
+            {
+                ["grid"] = cleanTarget,
+                ["type"] = 2,
+                ["color"] = DefaultZaloBoardColor,
+                ["emoji"] = string.Empty,
+                ["startTime"] = -1,
+                ["duration"] = -1,
+                ["params"] = topicParamsJson,
+                ["pinAct"] = 1,
+                ["repeat"] = 0,
+                ["imei"] = session.Material.Imei,
+            };
+
+            string encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+            string pathAndQuery = MakePathAndQuery("/api/board/topic/createv2");
+            using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+                "group_board",
+                host,
+                pathAndQuery,
+                HttpMethod.Post,
+                () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+                ct: ct).ConfigureAwait(false);
+            JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+            JsonNode? dataNode = DecryptDataNode(session, node);
+            return ExtractTopicId(dataNode, node);
+        }
+
+        string friendHost = GetFriendBoardHost(session);
+        async Task<(int ErrorCode, string? ErrorMessage, string TopicId)> SendOneOnePinAsync(long version)
+        {
+            JsonObject payload = new()
+            {
+                ["conversationId"] = cleanTarget,
+                ["topic"] = new JsonObject
+                {
+                    ["type"] = 2,
+                    ["color"] = DefaultZaloBoardColor,
+                    ["emoji"] = string.Empty,
+                    ["startTime"] = -1,
+                    ["duration"] = -1,
+                    ["repeat"] = 0,
+                    ["src"] = -1,
+                    ["pinAct"] = 1,
+                    ["params"] = topicParamsJson,
+                },
+                ["version"] = version,
+                ["lang"] = "vi",
+            };
+            string enc = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+            string pathAndQuery = $"{MakePathAndQuery("/api/friendboard/create")}&params={Uri.EscapeDataString(enc)}";
+            using HttpResponseMessage resp = await http.RequestWithFailoverAsync("friend_board", friendHost, pathAndQuery, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+            JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+            JsonNode? unwrapped = EndpointSupport.UnwrapDecrypt(node, session.Material.SecretKey);
+            int code = ReadInt(unwrapped?["error_code"]) ?? ReadInt(node?["error_code"]) ?? 0;
+            string? msg = ReadIdString(unwrapped?["error_message"]) ?? ReadIdString(node?["error_message"]);
+            string topicId = code == 0 ? ExtractTopicId(unwrapped?["data"] ?? unwrapped, node) : string.Empty;
+            return (code, msg, topicId);
+        }
+
+        (int errCode, string? errMsg, string createdTopicId) = await SendOneOnePinAsync(0).ConfigureAwait(false);
+        if (errCode == 183)
+        {
+            (_, long liveVer) = await GetPinnedMessagesWithVersionAsync(http, session, threadId, threadType, ct).ConfigureAwait(false);
+            (errCode, errMsg, createdTopicId) = await SendOneOnePinAsync(liveVer).ConfigureAwait(false);
+        }
+
+        if (errCode != 0)
+        {
+            throw new ZaloApiException(errMsg ?? $"PinMessage failed ({errCode})", errCode);
+        }
+
+        return createdTopicId;
+    }
+
+    public static async Task UnpinMessageAsync(
+        ZaloHttpClient http, ZaloSession session, string threadId, ZaloThreadType threadType, string topicId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        ArgumentException.ThrowIfNullOrWhiteSpace(topicId);
+
+        bool isGroup = threadType == ZaloThreadType.Group;
+        string cleanTarget = isGroup ? UndoApis.CleanGroupId(threadId) : threadId.Trim();
+        string serviceKey = isGroup ? "group_board" : "friend_board";
+        string host = isGroup ? GetBoardHost(session) : GetFriendBoardHost(session);
+        string path = isGroup ? "/api/board/multi_unpin" : "/api/friendboard/multi_unpin";
+
+        async Task<(int ErrorCode, string? ErrorMessage)> SendUnpinAsync(long version)
+        {
+            JsonArray topicsArr =
+            [
+                new JsonObject
+                {
+                    ["topicId"] = topicId.Trim(),
+                    ["topicType"] = 2,
+                }
+            ];
+            JsonObject payload = isGroup
+                ? new JsonObject
+                {
+                    ["grid"] = cleanTarget,
+                    ["topics"] = topicsArr,
+                    ["boardVersion"] = version,
+                }
+                : new JsonObject
+                {
+                    ["conversationId"] = cleanTarget,
+                    ["topics"] = topicsArr,
+                    ["version"] = version,
+                    ["lang"] = "vi",
+                };
+
+            string enc = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+            string pathAndQuery = $"{MakePathAndQuery(path)}&params={Uri.EscapeDataString(enc)}";
+            using HttpResponseMessage resp = await http.RequestWithFailoverAsync(serviceKey, host, pathAndQuery, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+            JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+            JsonNode? unwrapped = EndpointSupport.UnwrapDecrypt(node, session.Material.SecretKey);
+            int code = ReadInt(unwrapped?["error_code"]) ?? ReadInt(node?["error_code"]) ?? 0;
+            string? msg = ReadIdString(unwrapped?["error_message"]) ?? ReadIdString(node?["error_message"]);
+            return (code, msg);
+        }
+
+        (int errCode, string? errMsg) = await SendUnpinAsync(0).ConfigureAwait(false);
+        if (errCode == 183)
+        {
+            (_, long liveVer) = await GetPinnedMessagesWithVersionAsync(http, session, threadId, threadType, ct).ConfigureAwait(false);
+            (errCode, errMsg) = await SendUnpinAsync(liveVer).ConfigureAwait(false);
+        }
+
+        if (errCode != 0)
+        {
+            throw new ZaloApiException(errMsg ?? $"UnpinMessage failed ({errCode})", errCode);
+        }
+    }
+
+    public static async Task<IReadOnlyList<ZaloPinnedMessageTopic>> GetPinnedMessagesAsync(
+        ZaloHttpClient http, ZaloSession session, string threadId, ZaloThreadType threadType, CancellationToken ct)
+    {
+        (IReadOnlyList<ZaloPinnedMessageTopic> topics, _) = await GetPinnedMessagesWithVersionAsync(http, session, threadId, threadType, ct).ConfigureAwait(false);
+        return topics;
+    }
+
+    private static async Task<(IReadOnlyList<ZaloPinnedMessageTopic> Topics, long Version)> GetPinnedMessagesWithVersionAsync(
+        ZaloHttpClient http, ZaloSession session, string threadId, ZaloThreadType threadType, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+
+        bool isGroup = threadType == ZaloThreadType.Group;
+        string cleanTarget = isGroup ? UndoApis.CleanGroupId(threadId) : threadId.Trim();
+
+        if (isGroup)
+        {
+            string host = GetBoardHost(session);
+            JsonObject pinListPayload = new()
+            {
+                ["groupId"] = cleanTarget,
+                ["boardVersion"] = 0,
+                ["imei"] = session.Material.Imei,
+            };
+            string encPinList = ZaloCipher.EncodeAes(session.Material.SecretKey, pinListPayload.ToJsonString());
+            string pinListPath = $"{MakePathAndQuery("/api/board/pin/list")}&params={Uri.EscapeDataString(encPinList)}";
+
+            try
+            {
+                using HttpResponseMessage resp = await http.RequestWithFailoverAsync("group_board", host, pinListPath, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+                JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+                JsonNode? dataNode = DecryptDataNode(session, node);
+                return ParsePinnedMessageTopics(dataNode, node);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                JsonObject boardListPayload = new()
+                {
+                    ["group_id"] = cleanTarget,
+                    ["board_type"] = 0,
+                    ["page"] = 0,
+                    ["count"] = 50,
+                    ["last_id"] = 0,
+                    ["last_type"] = 0,
+                    ["imei"] = session.Material.Imei,
+                };
+                string encBoardList = ZaloCipher.EncodeAes(session.Material.SecretKey, boardListPayload.ToJsonString());
+                string boardListPath = $"{MakePathAndQuery("/api/board/list")}&params={Uri.EscapeDataString(encBoardList)}";
+                using HttpResponseMessage fbResp = await http.RequestWithFailoverAsync("group_board", host, boardListPath, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+                JsonNode? fbNode = await ZaloHttpClient.ReadJsonAsync(fbResp, ct).ConfigureAwait(false);
+                JsonNode? fbData = DecryptDataNode(session, fbNode);
+                return ParsePinnedMessageTopics(fbData, fbNode);
+            }
+        }
+
+        string friendHost = GetFriendBoardHost(session);
+        JsonObject oneOnePayload = new()
+        {
+            ["conversationId"] = cleanTarget,
+            ["version"] = 0,
+        };
+        string encOneOne = ZaloCipher.EncodeAes(session.Material.SecretKey, oneOnePayload.ToJsonString());
+        string oneOnePath = $"{MakePathAndQuery("/api/friendboard/list")}&params={Uri.EscapeDataString(encOneOne)}";
+        using HttpResponseMessage ooResp = await http.RequestWithFailoverAsync("friend_board", friendHost, oneOnePath, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? ooNode = await ZaloHttpClient.ReadJsonAsync(ooResp, ct).ConfigureAwait(false);
+        JsonNode? ooData = DecryptDataNode(session, ooNode);
+        return ParsePinnedMessageTopics(ooData, ooNode);
+    }
+
+    private static string ExtractTopicId(JsonNode? dataNode, JsonNode? rootNode)
+    {
+        if (dataNode is JsonValue dv && dv.TryGetValue(out string? str) && !string.IsNullOrWhiteSpace(str))
+        {
+            if (str.TrimStart().StartsWith('{'))
+            {
+                try { dataNode = JsonNode.Parse(str.Trim()); } catch { return str.Trim(); }
+            }
+            else
+            {
+                return str.Trim();
+            }
+        }
+
+        return ReadIdString(dataNode?["topic"]?["id"])
+            ?? ReadIdString(dataNode?["topic"]?["topicId"])
+            ?? ReadIdString(dataNode?["id"])
+            ?? ReadIdString(dataNode?["topicId"])
+            ?? ReadIdString(dataNode?["data"]?["id"])
+            ?? ReadIdString(dataNode?["data"]?["topicId"])
+            ?? ReadIdString(rootNode?["id"])
+            ?? string.Empty;
+    }
+
+    private static (IReadOnlyList<ZaloPinnedMessageTopic> Topics, long Version) ParsePinnedMessageTopics(JsonNode? dataNode, JsonNode? rootNode)
+    {
+        if (dataNode is JsonValue sv && sv.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s))
+        {
+            try { dataNode = JsonNode.Parse(s.Trim()); } catch { }
+        }
+
+        long version = ReadLong(dataNode?["version"] ?? dataNode?["boardVersion"] ?? rootNode?["version"] ?? rootNode?["boardVersion"]) ?? 0;
+
+        List<JsonNode> rawItems = [];
+        if (dataNode is JsonArray directArr)
+        {
+            foreach (JsonNode? it in directArr)
+            {
+                if (it is not null)
+                {
+                    rawItems.Add(it);
+                }
+            }
+        }
+        else if (dataNode is JsonObject map)
+        {
+            foreach (string key in new[] { "topics", "topic", "items", "data", "boards" })
+            {
+                if (map[key] is JsonArray subArr)
+                {
+                    foreach (JsonNode? it in subArr)
+                    {
+                        if (it is not null)
+                        {
+                            rawItems.Add(it);
+                        }
+                    }
+                }
+                else if (map[key] is JsonObject singleObj)
+                {
+                    rawItems.Add(singleObj);
+                }
+            }
+        }
+
+        List<ZaloPinnedMessageTopic> topics = [];
+        foreach (JsonNode item in rawItems)
+        {
+            string topicId = ReadIdString(item["id"] ?? item["topicId"]) ?? string.Empty;
+            if (string.IsNullOrEmpty(topicId))
+            {
+                continue;
+            }
+
+            List<string> msgIds = [];
+            string senderName = string.Empty;
+            string preview = string.Empty;
+
+            JsonNode? paramsNode = item["params"];
+            if (paramsNode is JsonValue pv && pv.TryGetValue(out string? pStr) && !string.IsNullOrWhiteSpace(pStr))
+            {
+                try { paramsNode = JsonNode.Parse(pStr.Trim()); } catch { paramsNode = null; }
+            }
+
+            if (paramsNode is JsonObject pObj)
+            {
+                foreach (string msgKey in new[] { "global_msg_id", "client_msg_id", "msgId", "cliMsgId" })
+                {
+                    string? mid = ReadIdString(pObj[msgKey]);
+                    if (!string.IsNullOrEmpty(mid) && mid != "0" && !msgIds.Contains(mid))
+                    {
+                        msgIds.Add(mid);
+                    }
+                }
+
+                senderName = ReadIdString(pObj["senderName"] ?? pObj["sender"])?.Trim() ?? string.Empty;
+                preview = ReadIdString(pObj["title"] ?? pObj["msg"])?.Trim() ?? string.Empty;
+            }
+
+            topics.Add(new ZaloPinnedMessageTopic(topicId, msgIds, senderName, preview, version));
+        }
+
+        return (topics, version);
+    }
+
+    public static async Task<ZaloReminderResponses> GetReminderResponsesAsync(
+        ZaloHttpClient http, ZaloSession session, string reminderId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(reminderId);
+
+        string host = GetBoardHost(session);
+        JsonObject payload = new() { ["eventId"] = reminderId.Trim() };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"{MakePathAndQuery("/api/board/topic/listResponseEvent")}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("group_board", host, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
+        int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
+        if (errorCode != 0)
+        {
+            throw new ZaloApiException(ReadIdString(root?["error_message"] ?? json?["error_message"]) ?? $"GetReminderResponses failed ({errorCode})", errorCode);
+        }
+
+        JsonNode? data = root?["data"] ?? root;
+        static List<string> ReadUidList(JsonNode? node)
+        {
+            List<string> list = [];
+            if (node is JsonArray arr)
+            {
+                foreach (JsonNode? item in arr)
+                {
+                    if (ReadIdString(item) is { Length: > 0 } uid)
+                    {
+                        list.Add(uid);
+                    }
+                }
+            }
+            return list;
+        }
+
+        return new ZaloReminderResponses(
+            ReadUidList(data?["acceptMember"]),
+            ReadUidList(data?["rejectMember"]));
+    }
+}

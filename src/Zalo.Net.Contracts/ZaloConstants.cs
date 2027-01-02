@@ -17,8 +17,8 @@ public static class ZaloConstants
         /// <summary>Default Zalo Web API type constant (30).</summary>
         public const int ApiType = 30;
 
-        /// <summary>Default Zalo Web API version constant (694).</summary>
-        public const int ApiVersion = 694;
+        /// <summary>Default Zalo Web API version constant (697).</summary>
+        public const int ApiVersion = 697;
 
         /// <summary>Verified MENTION_ALL_ID ("-1") for @All group mentions.</summary>
         public const string MentionAllUid = "-1";
@@ -57,6 +57,12 @@ public static class ZaloConstants
         /// <summary>Default group board/note/reminder gateway host.</summary>
         public const string GroupBoard = "https://groupboard-wpa.chat.zalo.me";
 
+        /// <summary>Default 1-on-1 friend board (pinned messages) gateway host.</summary>
+        public const string FriendBoard = "https://friendboard-wpa.chat.zalo.me";
+
+        /// <summary>Default znoise ID resolution gateway host.</summary>
+        public const string Zwid = "https://zwid.api.zalo.me";
+
         /// <summary>Default conversation label gateway host.</summary>
         public const string Label = "https://label-wpa.chat.zalo.me";
 
@@ -74,6 +80,15 @@ public static class ZaloConstants
 
         /// <summary>Default file attachment gateway host.</summary>
         public const string File = "https://tt-files-wpa.chat.zalo.me";
+
+        /// <summary>Default VoIP call signaling gateway host.</summary>
+        public const string VoiceCall = "https://voicecall.chat.zalo.me";
+
+        /// <summary>Default linked-devices (<c>aext</c>) gateway host.</summary>
+        public const string Aext = "https://aext.chat.zalo.me";
+
+        /// <summary>Default post-sync media action gateway host.</summary>
+        public const string SyncAction = "https://sync-action.chat.zalo.me";
 
         /// <summary>Default Origin header value.</summary>
         public const string Origin = "https://chat.zalo.me";
@@ -153,6 +168,16 @@ public static class ZaloConstants
                     AddUnique(list, "https://tt-groupboard-wpa.chat.zalo.me");
                     AddUnique(list, Group);
                     break;
+                case "friend_board":
+                    AddUnique(list, FriendBoard);
+                    AddUnique(list, "https://board-wpa.chat.zalo.me");
+                    AddUnique(list, GroupBoard);
+                    break;
+                case "zwid":
+                    AddUnique(list, Zwid);
+                    AddUnique(list, Profile);
+                    AddUnique(list, "https://tt-profile-wpa.chat.zalo.me");
+                    break;
                 case "label":
                     AddUnique(list, Label);
                     AddUnique(list, "https://tt-label-wpa.chat.zalo.me");
@@ -169,23 +194,46 @@ public static class ZaloConstants
                     break;
                 case "reaction":
                     AddUnique(list, Reaction);
+                    AddUnique(list, "https://reaction.api.zaloapp.com");
                     AddUnique(list, "https://tt-react-wpa.chat.zalo.me");
                     break;
                 case "file":
                 case "files":
                     AddUnique(list, File);
+                    AddUnique(list, "https://tt-files-wpa.zaloapp.com");
                     AddUnique(list, "https://file-wpa.chat.zalo.me");
                     AddUnique(list, "https://tt-files-wpa.chat.zalo.me");
                     break;
                 case "cloud_msg":
                 case "zcloud":
+                case "group_cloud_message":
                     AddUnique(list, CloudMsg);
+                    AddUnique(list, "https://tt-group-cm.api.zaloapp.com");
                     AddUnique(list, "https://zcld.chat.zalo.me");
                     break;
                 case "login":
-                case "auth":
                     AddUnique(list, Login);
                     AddUnique(list, AuthLogin);
+                    break;
+                case "auth":
+                    AddUnique(list, AuthLogin);
+                    AddUnique(list, Login);
+                    break;
+                case "voice_call":
+                case "voicecall":
+                    AddUnique(list, VoiceCall);
+                    AddUnique(list, "https://tt-voicecall-wpa.chat.zalo.me");
+                    AddUnique(list, "https://voicecall.api.zaloapp.com");
+                    break;
+                case "aext":
+                    AddUnique(list, Aext);
+                    AddUnique(list, Login);
+                    AddUnique(list, Profile);
+                    break;
+                case "sync_action":
+                    AddUnique(list, SyncAction);
+                    AddUnique(list, File);
+                    AddUnique(list, Login);
                     break;
                 default:
                     AddUnique(list, Chat);

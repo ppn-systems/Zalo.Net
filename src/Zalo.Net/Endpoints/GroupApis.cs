@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Linq;
 using System.Net.Http;
 using System.Text.Json.Nodes;
@@ -16,23 +17,74 @@ using Zalo.Net.Cryptography;
 
 namespace Zalo.Net.Endpoints;
 
-internal static class GroupApis
+internal static partial class GroupApis
 {
     private static string GetGroupHost(ZaloSession session)
-    {
-        if (session.ServiceMap.TryGetValue("group", out string[]? hosts) && hosts.Length > 0)
-        {
-            return hosts[0].StartsWith("http", StringComparison.OrdinalIgnoreCase) ? hosts[0] : $"https://{hosts[0]}";
-        }
+        => EndpointSupport.GetHost(session, "group", ZaloConstants.Hosts.Group);
 
-        return ZaloConstants.Hosts.Group;
-    }
+    private static string MakePathAndQuery(string path)
+        => $"{path}{(path.Contains('?', StringComparison.Ordinal) ? "&" : "?")}zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
 
     private static string MakeUrl(string baseUrl, string path)
     {
         string baseClean = baseUrl.EndsWith('/') ? baseUrl[..^1] : baseUrl;
         string sep = path.Contains('?', StringComparison.Ordinal) ? "&" : "?";
         return $"{baseClean}{path}{sep}zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+    }
+
+    private static string? ReadIdOrStr(JsonNode? node)
+    {
+        if (node is not JsonValue val)
+        {
+            return null;
+        }
+        if (val.TryGetValue(out string? s))
+        {
+            return s;
+        }
+        return val.GetValueKind() == System.Text.Json.JsonValueKind.Number ? val.ToString() : null;
+    }
+
+    private static int ReadInt(JsonNode? node, int fallback = 0)
+    {
+        if (node is not JsonValue val)
+        {
+            return fallback;
+        }
+        if (val.TryGetValue(out int i))
+        {
+            return i;
+        }
+        if (val.TryGetValue(out long l) && l is >= int.MinValue and <= int.MaxValue)
+        {
+            return (int)l;
+        }
+        if (val.TryGetValue(out string? s) && int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+        {
+            return parsed;
+        }
+        return fallback;
+    }
+
+    private static bool ReadFlag(JsonNode? node, bool fallback = false)
+    {
+        if (node is not JsonValue val)
+        {
+            return fallback;
+        }
+        if (val.TryGetValue(out bool b))
+        {
+            return b;
+        }
+        if (val.TryGetValue(out int i))
+        {
+            return i != 0;
+        }
+        if (val.TryGetValue(out string? s))
+        {
+            return s == "1" || string.Equals(s, "true", StringComparison.OrdinalIgnoreCase);
+        }
+        return fallback;
     }
 
     [SuppressMessage("Trimming", "IL2026:Members annotated with 'RequiresUnreferencedCodeAttribute' may break when trimming", Justification = "JsonArray Add primitive string")]
@@ -77,47 +129,7 @@ internal static class GroupApis
     }
 
     private static JsonNode? DecryptDataNode(ZaloSession session, JsonNode? node)
-    {
-        if (node is null)
-        {
-            return null;
-        }
-        JsonNode? dataNode = node["data"];
-        if (dataNode is null)
-        {
-            return null;
-        }
-
-        if (dataNode.GetValueKind() == System.Text.Json.JsonValueKind.String)
-        {
-            string encStr = dataNode.GetValue<string>();
-            if (string.IsNullOrWhiteSpace(encStr))
-            {
-                return null;
-            }
-
-            string? decrypted = ZaloCipher.DecodeAes(session.Material.SecretKey, encStr)
-                             ?? ZaloCipher.DecodeAesUtf8Key(session.Material.SecretKey, encStr);
-            if (!string.IsNullOrWhiteSpace(decrypted))
-            {
-                try
-                {
-                    JsonNode? decodedJson = JsonNode.Parse(decrypted);
-                    if (decodedJson is JsonObject obj && obj.ContainsKey("data"))
-                    {
-                        return obj["data"];
-                    }
-                    return decodedJson;
-                }
-                catch
-                {
-                    // Fallback to raw data node
-                }
-            }
-        }
-
-        return dataNode;
-    }
+        => EndpointSupport.DecryptDataNode(session, node);
 
     public static async Task<ZaloGroupCreateResult> CreateGroupAsync(
         ZaloHttpClient http, ZaloSession session, string groupName, IEnumerable<string> memberIds, CancellationToken ct)
@@ -371,9 +383,9 @@ internal static class GroupApis
         ArgumentNullException.ThrowIfNull(session);
 
         string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/getlg/v4");
+        string pathAndQuery = MakePathAndQuery("/api/group/getlg/v4");
 
-        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("group", host, pathAndQuery, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
         JsonNode? dataNode = DecryptDataNode(session, node) ?? node?["data"];
 
@@ -404,47 +416,266 @@ internal static class GroupApis
             return [];
         }
 
-        string getMgUrl = MakeUrl(host, "/api/group/getmg-v2");
-        JsonObject gridMap = [];
-        foreach (string id in groupIds)
+        IReadOnlyList<ZaloGroupDetail> details = await GetGroupInfosAsync(http, session, groupIds, ct).ConfigureAwait(false);
+        if (details.Count > 0)
         {
-            gridMap[id] = 0;
-        }
-
-        JsonObject payload = new()
-        {
-            ["gridVerMap"] = gridMap.ToJsonString()
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (!string.IsNullOrEmpty(encryptedParams))
-        {
-            using FormUrlEncodedContent formBody = new([new KeyValuePair<string, string>("params", encryptedParams)]);
-            using HttpResponseMessage mgResp = await http.RequestAsync(getMgUrl, HttpMethod.Post, body: formBody, ct: ct).ConfigureAwait(false);
-            JsonNode? mgNode = await ZaloHttpClient.ReadJsonAsync(mgResp, ct).ConfigureAwait(false);
-            JsonNode? mgDataNode = DecryptDataNode(session, mgNode) ?? mgNode?["data"];
-
-            if (mgDataNode?["gridInfoMap"] is JsonObject infoMap)
-            {
-                List<ZaloGroupInfo> result = [];
-                foreach (KeyValuePair<string, JsonNode?> kvp in infoMap)
-                {
-                    if (kvp.Value is JsonObject item)
-                    {
-                        string gId = kvp.Key;
-                        string gName = item["name"]?.GetValue<string>() ?? item["gname"]?.GetValue<string>() ?? $"Group {gId}";
-                        string? avatar = item["avatar"]?.GetValue<string>() ?? item["gavatar"]?.GetValue<string>();
-                        int memCount = item["totalMem"]?.GetValue<int>() ?? item["memCount"]?.GetValue<int>() ?? 0;
-                        string ownerId = item["creatorId"]?.GetValue<string>() ?? item["ownerId"]?.GetValue<string>() ?? "";
-
-                        result.Add(new ZaloGroupInfo(gId, gName, avatar, memCount, ownerId));
-                    }
-                }
-                return result;
-            }
+            return [.. details.Select(static d => new ZaloGroupInfo(d.GroupId, d.Name, d.AvatarUrl, d.TotalMembers, d.CreatorId))];
         }
 
         return [.. groupIds.Select(id => new ZaloGroupInfo(id, $"Group {id}", null, 0, ""))];
+    }
+
+    public static async Task<IReadOnlyList<ZaloGroupDetail>> GetGroupInfosAsync(
+        ZaloHttpClient http, ZaloSession session, IReadOnlyList<string> groupIds, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        if (groupIds is null || groupIds.Count == 0)
+        {
+            return [];
+        }
+
+        JsonObject gridMap = [];
+        foreach (string rawId in groupIds)
+        {
+            if (string.IsNullOrWhiteSpace(rawId))
+            {
+                continue;
+            }
+            string clean = UndoApis.CleanGroupId(rawId);
+            if (!string.IsNullOrEmpty(clean))
+            {
+                gridMap[clean] = 0;
+            }
+        }
+
+        if (gridMap.Count == 0)
+        {
+            return [];
+        }
+
+        string host = GetGroupHost(session);
+        string pathAndQuery = MakePathAndQuery("/api/group/getmg-v2");
+        JsonObject payload = new()
+        {
+            ["gridVerMap"] = gridMap.ToJsonString(),
+            ["imei"] = session.Material.Imei,
+        };
+
+        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+        if (string.IsNullOrEmpty(encryptedParams))
+        {
+            throw new ZaloApiException("Failed to encrypt getmg-v2 payload");
+        }
+
+        using HttpResponseMessage mgResp = await http.RequestWithFailoverAsync(
+            "group",
+            host,
+            pathAndQuery,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
+        JsonNode? mgNode = await ZaloHttpClient.ReadJsonAsync(mgResp, ct).ConfigureAwait(false);
+        JsonNode? mgDataNode = DecryptDataNode(session, mgNode) ?? mgNode?["data"];
+        if (mgDataNode is JsonValue strVal && strVal.TryGetValue(out string? innerJson) && !string.IsNullOrWhiteSpace(innerJson))
+        {
+            try { mgDataNode = JsonNode.Parse(innerJson.Trim()); } catch { }
+        }
+        mgDataNode = mgDataNode?["data"] ?? mgDataNode;
+
+        HashSet<string> removed = new(StringComparer.Ordinal);
+        if (mgDataNode?["removedsGroup"] is JsonArray remArr)
+        {
+            foreach (JsonNode? r in remArr)
+            {
+                if (ReadIdOrStr(r) is { Length: > 0 } rId)
+                {
+                    _ = removed.Add(UndoApis.CleanGroupId(rId));
+                }
+            }
+        }
+
+        if (mgDataNode?["gridInfoMap"] is not JsonObject infoMap)
+        {
+            return [];
+        }
+
+        List<ZaloGroupDetail> result = new(infoMap.Count);
+        foreach (KeyValuePair<string, JsonNode?> kvp in infoMap)
+        {
+            string gId = UndoApis.CleanGroupId(kvp.Key);
+            if (removed.Contains(gId) || kvp.Value is not JsonObject item)
+            {
+                continue;
+            }
+
+            result.Add(ParseGroupDetail(gId, item, session.Uid));
+        }
+
+        return result;
+    }
+
+    public static async Task<ZaloGroupDetail?> GetGroupInfoAsync(
+        ZaloHttpClient http, ZaloSession session, string groupId, CancellationToken ct)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
+        IReadOnlyList<ZaloGroupDetail> list = await GetGroupInfosAsync(http, session, [groupId], ct).ConfigureAwait(false);
+        return list.Count > 0 ? list[0] : null;
+    }
+
+    public static async Task<IReadOnlyList<ZaloGroupMember>> GetGroupMembersAsync(
+        ZaloHttpClient http, ZaloSession session, string groupId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
+
+        ZaloGroupDetail? detail = await GetGroupInfoAsync(http, session, groupId, ct).ConfigureAwait(false);
+        if (detail is null || detail.MemberIds.Count == 0)
+        {
+            return [];
+        }
+
+        Dictionary<string, (string DisplayName, string ZaloName, string? AvatarUrl)> profiles =
+            await FriendApis.GetGroupMemberProfilesMapAsync(http, session, detail.MemberIds, ct).ConfigureAwait(false);
+
+        HashSet<string> adminSet = new(detail.AdminIds, StringComparer.Ordinal);
+        List<ZaloGroupMember> members = new(detail.MemberIds.Count);
+        foreach (string uid in detail.MemberIds)
+        {
+            ZaloGroupMemberRole role = string.Equals(uid, detail.CreatorId, StringComparison.Ordinal)
+                ? ZaloGroupMemberRole.Owner
+                : adminSet.Contains(uid)
+                    ? ZaloGroupMemberRole.Deputy
+                    : ZaloGroupMemberRole.Member;
+
+            if (profiles.TryGetValue(uid, out (string DisplayName, string ZaloName, string? AvatarUrl) p))
+            {
+                members.Add(new ZaloGroupMember(uid, p.DisplayName, p.ZaloName, p.AvatarUrl, role));
+            }
+            else
+            {
+                members.Add(new ZaloGroupMember(uid, uid, string.Empty, null, role));
+            }
+        }
+
+        return members;
+    }
+
+    private static ZaloGroupDetail ParseGroupDetail(string groupId, JsonObject item, string selfUid)
+    {
+        string gName = ReadIdOrStr(item["name"])
+                    ?? ReadIdOrStr(item["groupName"])
+                    ?? ReadIdOrStr(item["gname"])
+                    ?? ReadIdOrStr(item["displayName"])
+                    ?? $"Group {groupId}";
+        string desc = ReadIdOrStr(item["desc"]) ?? string.Empty;
+        string? avatar = ReadIdOrStr(item["fullAvt"]) ?? ReadIdOrStr(item["avt"]) ?? ReadIdOrStr(item["avatar"]) ?? ReadIdOrStr(item["gavatar"]);
+        if (!string.IsNullOrEmpty(avatar) && avatar.EndsWith("/default", StringComparison.OrdinalIgnoreCase))
+        {
+            avatar = null;
+        }
+
+        string creatorId = ReadIdOrStr(item["creatorId"]) ?? ReadIdOrStr(item["ownerId"]) ?? string.Empty;
+        string globalId = ReadIdOrStr(item["globalId"]) ?? string.Empty;
+
+        List<string> adminIds = [];
+        if (item["adminIds"] is JsonArray adminsArr)
+        {
+            foreach (JsonNode? a in adminsArr)
+            {
+                if (ReadIdOrStr(a) is { Length: > 0 } aid && !adminIds.Contains(aid))
+                {
+                    adminIds.Add(aid);
+                }
+            }
+        }
+
+        List<string> rawMemberIds = [];
+        if (item["memVerList"] is JsonArray memVerArr)
+        {
+            foreach (JsonNode? m in memVerArr)
+            {
+                if (ReadIdOrStr(m) is { Length: > 0 } verStr)
+                {
+                    string uid = verStr.Split('_')[0].Trim();
+                    if (!string.IsNullOrEmpty(uid) && !rawMemberIds.Contains(uid))
+                    {
+                        rawMemberIds.Add(uid);
+                    }
+                }
+            }
+        }
+        if (item["currentMems"] is JsonArray currentMemsArr)
+        {
+            foreach (JsonNode? m in currentMemsArr)
+            {
+                string? uid = ReadIdOrStr(m?["id"] ?? m?["uid"] ?? m);
+                if (!string.IsNullOrEmpty(uid) && !rawMemberIds.Contains(uid))
+                {
+                    rawMemberIds.Add(uid);
+                }
+            }
+        }
+
+        List<string> orderedMemberIds = new(rawMemberIds.Count + adminIds.Count + 1);
+        if (!string.IsNullOrEmpty(creatorId))
+        {
+            orderedMemberIds.Add(creatorId);
+        }
+        foreach (string aid in adminIds)
+        {
+            if (!orderedMemberIds.Contains(aid))
+            {
+                orderedMemberIds.Add(aid);
+            }
+        }
+        foreach (string uid in rawMemberIds)
+        {
+            if (!orderedMemberIds.Contains(uid))
+            {
+                orderedMemberIds.Add(uid);
+            }
+        }
+
+        int reportedTotal = ReadInt(item["totalMember"] ?? item["totalMem"] ?? item["memCount"]);
+        int totalMembers = Math.Max(reportedTotal, orderedMemberIds.Count);
+
+        ZaloGroupSettingsOptions? settings = null;
+        bool lockSendMsg = false;
+        if (item["setting"] is JsonObject sObj)
+        {
+            lockSendMsg = ReadFlag(sObj["lockSendMsg"]);
+            settings = new ZaloGroupSettingsOptions(
+                BlockName: ReadFlag(sObj["blockName"]),
+                SignAdminMsg: ReadFlag(sObj["signAdminMsg"]),
+                SetTopicOnly: ReadFlag(sObj["setTopicOnly"]),
+                EnableMsgHistory: ReadFlag(sObj["enableMsgHistory"], fallback: true),
+                JoinApproval: ReadFlag(sObj["joinAppr"]),
+                LockCreatePost: ReadFlag(sObj["lockCreatePost"]),
+                LockCreatePoll: ReadFlag(sObj["lockCreatePoll"]),
+                LockSendMsg: lockSendMsg,
+                LockViewMember: ReadFlag(sObj["lockViewMember"]));
+        }
+
+        bool isPostingRestricted = lockSendMsg
+            && !string.IsNullOrEmpty(selfUid)
+            && !string.Equals(selfUid, creatorId, StringComparison.Ordinal)
+            && !adminIds.Contains(selfUid);
+
+        return new ZaloGroupDetail(
+            GroupId: groupId,
+            Name: gName,
+            Description: desc,
+            AvatarUrl: avatar,
+            TotalMembers: totalMembers,
+            CreatorId: creatorId,
+            AdminIds: adminIds,
+            MemberIds: orderedMemberIds,
+            GlobalId: globalId,
+            Settings: settings,
+            IsPostingRestricted: isPostingRestricted);
     }
 
     /// <summary>
@@ -705,383 +936,6 @@ internal static class GroupApis
         if (errorCode != 0)
         {
             throw new ZaloApiException(node?["error_message"]?.GetValue<string>() ?? $"ChangeGroupOwner failed with code {errorCode}", errorCode);
-        }
-    }
-
-    public static async Task<ZaloGroupLinkDetail> GetGroupLinkDetailAsync(
-        ZaloHttpClient http, ZaloSession session, string groupId, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(session);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
-
-        string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/link/detail");
-
-        JsonObject payload = new()
-        {
-            ["grid"] = groupId,
-            ["imei"] = session.Material.Imei
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
-        {
-            throw new ZaloApiException("Failed to encrypt GetGroupLinkDetail payload");
-        }
-
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? dataNode = DecryptDataNode(session, node) ?? node?["data"];
-
-        string link = dataNode?["link"]?.GetValue<string>() ?? string.Empty;
-        long exp = dataNode?["expiration_date"]?.GetValue<long>() ?? 0;
-        int enabledVal = dataNode?["enabled"]?.GetValue<int>() ?? (string.IsNullOrEmpty(link) ? 0 : 1);
-        return new ZaloGroupLinkDetail(link, exp, enabledVal == 1);
-    }
-
-    public static async Task<ZaloGroupLinkDetail> EnableGroupLinkAsync(
-        ZaloHttpClient http, ZaloSession session, string groupId, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(session);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
-
-        string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/link/new");
-
-        JsonObject payload = new()
-        {
-            ["grid"] = groupId,
-            ["imei"] = session.Material.Imei
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
-        {
-            throw new ZaloApiException("Failed to encrypt EnableGroupLink payload");
-        }
-
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? dataNode = DecryptDataNode(session, node) ?? node?["data"];
-
-        string link = dataNode?["link"]?.GetValue<string>() ?? string.Empty;
-        long exp = dataNode?["expiration_date"]?.GetValue<long>() ?? 0;
-        int enabledVal = dataNode?["enabled"]?.GetValue<int>() ?? 1;
-        return new ZaloGroupLinkDetail(link, exp, enabledVal == 1);
-    }
-
-    public static async Task DisableGroupLinkAsync(
-        ZaloHttpClient http, ZaloSession session, string groupId, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(session);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
-
-        string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/link/disable");
-
-        JsonObject payload = new()
-        {
-            ["grid"] = groupId
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
-        {
-            throw new ZaloApiException("Failed to encrypt DisableGroupLink payload");
-        }
-
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        int errorCode = node?["error_code"]?.GetValue<int>() ?? 0;
-        if (errorCode != 0)
-        {
-            throw new ZaloApiException(node?["error_message"]?.GetValue<string>() ?? $"DisableGroupLink failed with code {errorCode}", errorCode);
-        }
-    }
-
-    public static async Task<ZaloGroupInfo> GetGroupLinkInfoAsync(
-        ZaloHttpClient http, ZaloSession session, string groupLink, int memberPage, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(session);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupLink);
-
-        string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/link/ginfo");
-
-        JsonObject payload = new()
-        {
-            ["link"] = groupLink,
-            ["avatar_size"] = 120,
-            ["member_avatar_size"] = 120,
-            ["mpage"] = memberPage > 0 ? memberPage : 1
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
-        {
-            throw new ZaloApiException("Failed to encrypt GetGroupLinkInfo payload");
-        }
-
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? dataNode = DecryptDataNode(session, node) ?? node?["data"];
-
-        string gId = dataNode?["groupId"]?.GetValue<string>() ?? dataNode?["grid"]?.GetValue<string>() ?? string.Empty;
-        string name = dataNode?["name"]?.GetValue<string>() ?? string.Empty;
-        string? avatar = dataNode?["avt"]?.GetValue<string>() ?? dataNode?["fullAvt"]?.GetValue<string>();
-        int totalMem = dataNode?["totalMember"]?.GetValue<int>() ?? 0;
-        string creatorId = dataNode?["creatorId"]?.GetValue<string>() ?? string.Empty;
-
-        return new ZaloGroupInfo(gId, name, avatar, totalMem, creatorId);
-    }
-
-    public static async Task UpdateGroupSettingsAsync(
-        ZaloHttpClient http, ZaloSession session, string groupId, ZaloGroupSettingsOptions options, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(session);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
-        ArgumentNullException.ThrowIfNull(options);
-
-        string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/setting/update");
-
-        JsonObject payload = new()
-        {
-            ["blockName"] = options.BlockName ? 1 : 0,
-            ["signAdminMsg"] = options.SignAdminMsg ? 1 : 0,
-            ["setTopicOnly"] = options.SetTopicOnly ? 1 : 0,
-            ["enableMsgHistory"] = options.EnableMsgHistory ? 1 : 0,
-            ["joinAppr"] = options.JoinApproval ? 1 : 0,
-            ["lockCreatePost"] = options.LockCreatePost ? 1 : 0,
-            ["lockCreatePoll"] = options.LockCreatePoll ? 1 : 0,
-            ["lockSendMsg"] = options.LockSendMsg ? 1 : 0,
-            ["lockViewMember"] = options.LockViewMember ? 1 : 0,
-            ["bannFeature"] = 0,
-            ["dirtyMedia"] = 0,
-            ["banDuration"] = 0,
-            ["blocked_members"] = new JsonArray(),
-            ["grid"] = groupId,
-            ["imei"] = session.Material.Imei
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
-        {
-            throw new ZaloApiException("Failed to encrypt UpdateGroupSettings payload");
-        }
-
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        int errorCode = node?["error_code"]?.GetValue<int>() ?? 0;
-        if (errorCode != 0)
-        {
-            throw new ZaloApiException(node?["error_message"]?.GetValue<string>() ?? $"UpdateGroupSettings failed with code {errorCode}", errorCode);
-        }
-    }
-
-    public static async Task<IReadOnlyList<string>> GetPendingGroupMembersAsync(
-        ZaloHttpClient http, ZaloSession session, string groupId, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(session);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
-
-        string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/pending-mems/list");
-
-        JsonObject payload = new()
-        {
-            ["grid"] = groupId,
-            ["imei"] = session.Material.Imei
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
-        {
-            throw new ZaloApiException("Failed to encrypt GetPendingGroupMembers payload");
-        }
-
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? dataNode = DecryptDataNode(session, node) ?? node?["data"];
-
-        List<string> results = [];
-        if (dataNode?["users"] is JsonArray usersArr)
-        {
-            foreach (JsonNode? item in usersArr)
-            {
-                string? uid = item?["uid"]?.GetValue<string>() ?? item?["id"]?.GetValue<string>();
-                if (!string.IsNullOrWhiteSpace(uid))
-                {
-                    results.Add(uid);
-                }
-            }
-        }
-        return results;
-    }
-
-    public static async Task<IReadOnlyList<string>> GetGroupBlockedMembersAsync(
-        ZaloHttpClient http, ZaloSession session, string groupId, int page, int count, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(session);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
-
-        string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/blockedmems/list");
-
-        JsonObject payload = new()
-        {
-            ["grid"] = groupId,
-            ["page"] = page > 0 ? page : 1,
-            ["count"] = count > 0 ? count : 50,
-            ["imei"] = session.Material.Imei
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
-        {
-            throw new ZaloApiException("Failed to encrypt GetGroupBlockedMembers payload");
-        }
-
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? dataNode = DecryptDataNode(session, node) ?? node?["data"];
-
-        List<string> results = [];
-        if (dataNode?["blocked_members"] is JsonArray blockedArr)
-        {
-            foreach (JsonNode? item in blockedArr)
-            {
-                string? uid = item?["id"]?.GetValue<string>() ?? item?["uid"]?.GetValue<string>();
-                if (!string.IsNullOrWhiteSpace(uid))
-                {
-                    results.Add(uid);
-                }
-            }
-        }
-        return results;
-    }
-
-    public static async Task AddGroupBlockedMemberAsync(
-        ZaloHttpClient http, ZaloSession session, string groupId, string[] memberIds, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(session);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
-        ArgumentNullException.ThrowIfNull(memberIds);
-
-        if (memberIds.Length == 0)
-        {
-            return;
-        }
-
-        string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/blockedmems/add");
-
-        JsonObject payload = new()
-        {
-            ["grid"] = groupId,
-            ["members"] = ToJsonArray(memberIds)
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
-        {
-            throw new ZaloApiException("Failed to encrypt AddGroupBlockedMember payload");
-        }
-
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        int errorCode = node?["error_code"]?.GetValue<int>() ?? 0;
-        if (errorCode != 0)
-        {
-            throw new ZaloApiException(node?["error_message"]?.GetValue<string>() ?? $"AddGroupBlockedMember failed with code {errorCode}", errorCode);
-        }
-    }
-
-    public static async Task RemoveGroupBlockedMemberAsync(
-        ZaloHttpClient http, ZaloSession session, string groupId, string[] memberIds, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(session);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
-        ArgumentNullException.ThrowIfNull(memberIds);
-
-        if (memberIds.Length == 0)
-        {
-            return;
-        }
-
-        string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/blockedmems/remove");
-
-        JsonObject payload = new()
-        {
-            ["grid"] = groupId,
-            ["members"] = ToJsonArray(memberIds)
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
-        {
-            throw new ZaloApiException("Failed to encrypt RemoveGroupBlockedMember payload");
-        }
-
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        int errorCode = node?["error_code"]?.GetValue<int>() ?? 0;
-        if (errorCode != 0)
-        {
-            throw new ZaloApiException(node?["error_message"]?.GetValue<string>() ?? $"RemoveGroupBlockedMember failed with code {errorCode}", errorCode);
-        }
-    }
-
-    public static async Task PinGroupMessageAsync(
-        ZaloHttpClient http, ZaloSession session, string groupId, string msgId, CancellationToken ct)
-    {
-        ArgumentNullException.ThrowIfNull(http);
-        ArgumentNullException.ThrowIfNull(session);
-        ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
-        ArgumentException.ThrowIfNullOrWhiteSpace(msgId);
-
-        string host = GetGroupHost(session);
-        string url = MakeUrl(host, "/api/group/pin/topic");
-
-        JsonObject payload = new()
-        {
-            ["grid"] = groupId,
-            ["msgId"] = msgId,
-            ["pinAction"] = 1
-        };
-
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
-        {
-            throw new ZaloApiException("Failed to encrypt PinGroupMessage payload");
-        }
-
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        int errorCode = node?["error_code"]?.GetValue<int>() ?? 0;
-        if (errorCode != 0)
-        {
-            throw new ZaloApiException(node?["error_message"]?.GetValue<string>() ?? $"PinGroupMessage failed with code {errorCode}", errorCode);
         }
     }
 }

@@ -2,7 +2,6 @@
 // Licensed under the Apache License, Version 2.0.
 
 using System;
-using System.Collections.Generic;
 using System.Net.Http;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -86,17 +85,8 @@ public static class ReactionApis
         ArgumentException.ThrowIfNullOrWhiteSpace(cliMsgId);
 
         bool isGroup = type == ZaloThreadType.Group;
-        string endpointHost = session.ServiceMap.TryGetValue("reaction", out string[]? rHosts) && rHosts.Length > 0
-            ? rHosts[0]
-            : ZaloConstants.Hosts.Reaction;
-
-        if (!endpointHost.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-        {
-            endpointHost = $"https://{endpointHost}";
-        }
-
-        string path = isGroup ? "/api/group/reaction" : "/api/message/reaction";
-        string url = $"{endpointHost.TrimEnd('/')}{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        string endpointHost = EndpointSupport.GetHost(session, "reaction", ZaloConstants.Hosts.Reaction);
+        string pathAndQuery = EndpointSupport.MakePathAndQuery(isGroup ? "/api/group/reaction" : "/api/message/reaction");
 
         (int rType, string icon) = GetReactionDetails(reaction);
 
@@ -131,13 +121,13 @@ public static class ReactionApis
 
         JsonObject payload = new()
         {
-            ["react_list"] = reactList
+            ["react_list"] = reactList,
+            ["imei"] = session.Material.Imei,
         };
 
         if (isGroup)
         {
-            payload["grid"] = threadId;
-            payload["imei"] = session.Material.Imei;
+            payload["grid"] = UndoApis.CleanGroupId(threadId);
         }
         else
         {
@@ -150,24 +140,29 @@ public static class ReactionApis
             throw new ZaloApiException("Mã hóa tham số thả cảm xúc thất bại.");
         }
 
-        Dictionary<string, string> formBody = new()
-        {
-            ["params"] = encryptedParams
-        };
-
-        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, new FormUrlEncodedContent(formBody), ct: ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            "reaction",
+            endpointHost,
+            pathAndQuery,
+            HttpMethod.Post,
+            () => EndpointSupport.CreateParamsForm(encryptedParams),
+            ct: ct).ConfigureAwait(false);
 
         if (!resp.IsSuccessStatusCode)
         {
-            throw new ZaloApiException($"Thả cảm xúc thất bại với mã HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
+            throw new ZaloApiException($"Thả cảm xúc thất bại với mã HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}")
+            {
+                HttpStatus = (int)resp.StatusCode
+            };
         }
 
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        int errorCode = json?["error_code"]?.GetValue<int>() ?? -1;
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
+        int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? -1;
         if (errorCode != 0)
         {
-            string msg = json?["error_message"]?.GetValue<string>() ?? "Không rõ nguyên nhân";
-            throw new ZaloApiException($"Zalo Server báo lỗi thả cảm xúc ({errorCode}): {msg}");
+            string msg = root?["error_message"]?.GetValue<string>() ?? json?["error_message"]?.GetValue<string>() ?? "Không rõ nguyên nhân";
+            throw new ZaloApiException($"Zalo Server báo lỗi thả cảm xúc ({errorCode}): {msg}", errorCode);
         }
 
         if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.Message.ReactionSent))

@@ -215,6 +215,29 @@ public sealed class FriendAnswerTests
         Assert.Equal(code, list.Code);
     }
 
+    [Fact]
+    public async Task SentFriendRequests_Code112IsEmpty_OtherCodesThrowWithCode_UnreadableHasNoCode()
+    {
+        using ZaloWebClient client = new();
+
+        using (Gateway empty112 = new(200, """{"error_code":112,"data":null}"""))
+        {
+            Assert.Empty(await client.GetSentFriendRequestsAsync(MakeSession(empty112)));
+        }
+
+        using (Gateway refused = new(200, Encrypted("""{"error_code":999,"error_message":"refused"}""")))
+        {
+            ZaloApiException ex = await Assert.ThrowsAsync<ZaloApiException>(() => client.GetSentFriendRequestsAsync(MakeSession(refused)));
+            Assert.Equal(999, ex.Code);
+        }
+
+        using (Gateway unreadable = new(200, "<html></html>"))
+        {
+            ZaloApiException ex = await Assert.ThrowsAsync<ZaloApiException>(() => client.GetSentFriendRequestsAsync(MakeSession(unreadable)));
+            Assert.Null(ex.Code);
+        }
+    }
+
     private static async Task InvokeAsync(string call, Gateway gateway)
     {
         ZaloSession session = MakeSession(gateway);

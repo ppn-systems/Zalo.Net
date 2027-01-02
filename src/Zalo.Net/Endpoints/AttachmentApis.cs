@@ -19,7 +19,7 @@ namespace Zalo.Net.Endpoints;
 /// <summary>
 /// Endpoint helpers for image attachment and document file upload and sending.
 /// </summary>
-public static class AttachmentApis
+public static partial class AttachmentApis
 {
     private const int ChunkSize = 512 * 1024; // 512 KB limit per Zalo Server Protocol
     private const string DefaultFileHost = ZaloConstants.Hosts.File;
@@ -33,19 +33,25 @@ public static class AttachmentApis
         int TotalSize);
 
     private static string GetHost(ZaloSession session, string serviceKey, string defaultHost)
-    {
-        if (session.ServiceMap.TryGetValue(serviceKey, out string[]? hosts) && hosts.Length > 0)
-        {
-            return hosts[0].StartsWith("http", StringComparison.OrdinalIgnoreCase) ? hosts[0] : $"https://{hosts[0]}";
-        }
-        return defaultHost;
-    }
+        => EndpointSupport.GetHost(session, serviceKey, defaultHost);
 
     private static string MakeUrl(string baseUrl, string path)
     {
         string baseClean = baseUrl.EndsWith('/') ? baseUrl[..^1] : baseUrl;
         string sep = path.Contains('?', StringComparison.Ordinal) ? "&" : "?";
         return $"{baseClean}{path}{sep}zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+    }
+
+    private static string GetImageContentType(string fileName)
+    {
+        return Path.GetExtension(fileName).TrimStart('.').ToLowerInvariant() switch
+        {
+            "jpg" or "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "bmp" => "image/bmp",
+            _ => "image/png",
+        };
     }
 
     private static bool IsImageExtension(string fileName)
@@ -230,7 +236,7 @@ public static class AttachmentApis
 
             if (isGroup)
             {
-                dataParams["grid"] = threadId;
+                dataParams["grid"] = UndoApis.CleanGroupId(threadId);
             }
             else
             {
@@ -247,7 +253,7 @@ public static class AttachmentApis
 
             using MultipartFormDataContent content = new();
             using ByteArrayContent byteContent = new(fileBytes, i * ChunkSize, chunkLen);
-            byteContent.Headers.ContentType = MediaTypeHeaderValue.Parse("application/octet-stream");
+            byteContent.Headers.ContentType = MediaTypeHeaderValue.Parse(isImage ? GetImageContentType(fileName) : "application/octet-stream");
             content.Add(byteContent, "chunkContent", fileName);
 
             string requestUrl = $"{baseUrl}&type={typeParam}&params={Uri.EscapeDataString(encryptedParams)}";
@@ -348,13 +354,16 @@ public static class AttachmentApis
 
         if (isImage)
         {
+            string cleanTarget = isGroup ? UndoApis.CleanGroupId(threadId) : threadId;
             payload = isGroup
                 ? new JsonObject
                 {
                     ["photoId"] = upload.PhotoId,
                     ["clientId"] = now.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     ["desc"] = text,
-                    ["grid"] = threadId,
+                    ["grid"] = cleanTarget,
+                    ["visibility"] = 0,
+                    ["imei"] = session.Material.Imei,
                     ["rawUrl"] = upload.NormalUrl,
                     ["hdUrl"] = upload.HdUrl,
                     ["thumbUrl"] = upload.ThumbUrl,
@@ -362,14 +371,15 @@ public static class AttachmentApis
                     ["hdSize"] = upload.TotalSize.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     ["zsource"] = -1,
                     ["ttl"] = 0,
-                    ["jcp"] = /*lang=json,strict*/ "{\"convertible\":\"jxl\"}"
+                    ["jcp"] = /*lang=json,strict*/ "{\"convertible\":true}"
                 }
                 : new JsonObject
                 {
                     ["photoId"] = upload.PhotoId,
                     ["clientId"] = now.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     ["desc"] = text,
-                    ["toid"] = threadId,
+                    ["toid"] = cleanTarget,
+                    ["imei"] = session.Material.Imei,
                     ["rawUrl"] = upload.NormalUrl,
                     ["hdUrl"] = upload.HdUrl,
                     ["thumbUrl"] = upload.ThumbUrl,
@@ -377,12 +387,13 @@ public static class AttachmentApis
                     ["hdSize"] = upload.TotalSize.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     ["zsource"] = -1,
                     ["ttl"] = 0,
-                    ["jcp"] = /*lang=json,strict*/ "{\"convertible\":\"jxl\"}"
+                    ["jcp"] = /*lang=json,strict*/ "{\"convertible\":true}"
                 };
         }
         else
         {
             string fileExt = Path.GetExtension(fileName).TrimStart('.').ToLowerInvariant();
+            string cleanTarget = isGroup ? UndoApis.CleanGroupId(threadId) : threadId;
             payload = isGroup
                 ? new JsonObject
                 {
@@ -396,7 +407,8 @@ public static class AttachmentApis
                     ["fType"] = 1,
                     ["fileCount"] = 0,
                     ["fdata"] = "{}",
-                    ["grid"] = threadId,
+                    ["grid"] = cleanTarget,
+                    ["imei"] = session.Material.Imei,
                     ["fileUrl"] = upload.NormalUrl,
                     ["zsource"] = -1,
                     ["ttl"] = 0
@@ -413,7 +425,8 @@ public static class AttachmentApis
                     ["fType"] = 1,
                     ["fileCount"] = 0,
                     ["fdata"] = "{}",
-                    ["toid"] = threadId,
+                    ["toid"] = cleanTarget,
+                    ["imei"] = session.Material.Imei,
                     ["fileUrl"] = upload.NormalUrl,
                     ["zsource"] = -1,
                     ["ttl"] = 0
@@ -454,4 +467,304 @@ public static class AttachmentApis
 
         return new ZaloSendResult(msgId, now.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
+
+    /// <summary>
+    /// Uploads and sends a voice message (AAC/M4A/AMR) via <c>/api/*/voice/upload</c> and <c>/api/*/forward</c> (<c>msgType = 3</c>).
+    /// </summary>
+    public static async Task<ZaloSendResult> SendVoiceAsync(
+        ZaloHttpClient http,
+        ZaloSession session,
+        string threadId,
+        ZaloThreadType threadType,
+        byte[] voiceBytes,
+        string fileName = "voice.aac",
+        long durationSeconds = 1,
+        string? mimeType = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        ArgumentNullException.ThrowIfNull(voiceBytes);
+        if (voiceBytes.Length == 0)
+        {
+            throw new ArgumentException("Voice payload cannot be empty.", nameof(voiceBytes));
+        }
+
+        bool isGroup = threadType == ZaloThreadType.Group;
+        string cleanTarget = isGroup ? UndoApis.CleanGroupId(threadId) : threadId.Trim();
+        string fileHost = GetHost(session, "file", DefaultFileHost);
+        string uploadPath = isGroup ? "/api/group/voice/upload" : "/api/message/voice/upload";
+        string typeParam = isGroup ? "11" : "2";
+        string effectiveFileName = string.IsNullOrWhiteSpace(fileName) ? "voice.aac" : fileName.Trim();
+        string fileType = effectiveFileName.EndsWith(".amr", StringComparison.OrdinalIgnoreCase) ? "amr" : "aac";
+        string effectiveMime = string.IsNullOrWhiteSpace(mimeType)
+            ? (fileType == "amr" ? "audio/amr" : "audio/aac")
+            : mimeType.Trim();
+
+        long clientId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string clientIdStr = clientId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        long totalSize = voiceBytes.Length;
+
+        JsonObject uploadPayload = new()
+        {
+            [isGroup ? "grid" : "toid"] = cleanTarget,
+            ["clientId"] = clientIdStr,
+            ["fileName"] = effectiveFileName,
+            ["fileSize"] = totalSize,
+            ["totalSize"] = totalSize,
+            ["totalChunk"] = 1,
+            ["chunkId"] = 1,
+            ["duration"] = Math.Max(1, durationSeconds),
+            ["fileType"] = fileType,
+            ["imei"] = session.Material.Imei,
+            ["isE2EE"] = 0,
+        };
+
+        string encryptedUpload = ZaloCipher.EncodeAes(session.Material.SecretKey, uploadPayload.ToJsonString());
+        if (string.IsNullOrEmpty(encryptedUpload))
+        {
+            throw new ZaloApiException("Failed to encrypt voice upload payload");
+        }
+
+        string uploadPathAndQuery = $"{uploadPath}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={Uri.EscapeDataString(encryptedUpload)}&type={typeParam}";
+        using HttpResponseMessage upResp = await http.RequestWithFailoverAsync(
+            "file",
+            fileHost,
+            uploadPathAndQuery,
+            HttpMethod.Post,
+            () =>
+            {
+                MultipartFormDataContent form = new();
+                ByteArrayContent part = new(voiceBytes);
+                part.Headers.ContentType = MediaTypeHeaderValue.Parse(effectiveMime);
+                form.Add(part, "chunkContent", effectiveFileName);
+                return form;
+            },
+            ct: ct).ConfigureAwait(false);
+
+        JsonNode? upJson = await ZaloHttpClient.ReadJsonAsync(upResp, ct).ConfigureAwait(false);
+        int upErr = upJson?["error_code"]?.GetValue<int>() ?? 0;
+        if (upErr != 0)
+        {
+            throw new ZaloApiException(GetPropString(upJson, "error_message") ?? $"Voice upload failed ({upErr})", upErr);
+        }
+
+        JsonNode? dataNode = DecryptDataNode(session, upJson) ?? upJson?["data"] ?? upJson;
+        string? directMsgId = GetPropString(dataNode, "msgId");
+        string? amrUrl = GetPropString(dataNode, "5") ?? GetPropString(dataNode, "amr") ?? GetPropString(dataNode, "voiceUrl") ?? GetPropString(dataNode, "fileUrl") ?? GetPropString(dataNode, "url");
+        string? aacUrl = GetPropString(dataNode, "6") ?? GetPropString(dataNode, "aac") ?? GetPropString(dataNode, "m4a") ?? GetPropString(dataNode, "m4aUrl");
+
+        if (string.IsNullOrWhiteSpace(amrUrl) && string.IsNullOrWhiteSpace(aacUrl))
+        {
+            string? fileId = FindIdInJsonNode(dataNode) ?? FindIdInJsonNode(upJson);
+            if (!string.IsNullOrWhiteSpace(fileId))
+            {
+                if (ZaloFileDoneRegistry.TryGet(fileId, out string? regUrl) && !string.IsNullOrEmpty(regUrl))
+                {
+                    aacUrl = regUrl;
+                }
+                else
+                {
+                    for (int wait = 0; wait < 150; wait++)
+                    {
+                        await Task.Delay(100, ct).ConfigureAwait(false);
+                        if (ZaloFileDoneRegistry.TryGet(fileId, out string? wUrl) && !string.IsNullOrEmpty(wUrl))
+                        {
+                            aacUrl = wUrl;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(directMsgId) && directMsgId != "0" && (!string.IsNullOrWhiteSpace(amrUrl) || !string.IsNullOrWhiteSpace(aacUrl)))
+        {
+            return new ZaloSendResult(directMsgId, clientIdStr);
+        }
+
+        string voiceUrl = !string.IsNullOrWhiteSpace(amrUrl) ? amrUrl : (aacUrl ?? string.Empty);
+        string m4aUrl = !string.IsNullOrWhiteSpace(aacUrl) ? aacUrl : voiceUrl;
+        if (string.IsNullOrWhiteSpace(voiceUrl))
+        {
+            throw new ZaloApiException("Voice upload completed without returning a voice URL.");
+        }
+
+        JsonObject msgInfo = new()
+        {
+            ["voiceUrl"] = voiceUrl,
+            ["m4aUrl"] = m4aUrl,
+            ["fileSize"] = totalSize,
+            ["duration"] = Math.Max(1, durationSeconds) * 1000L,
+        };
+
+        JsonObject fwdPayload = new()
+        {
+            ["clientId"] = clientIdStr,
+            ["ttl"] = 0,
+            ["zsource"] = 704,
+            ["msgType"] = 3,
+            ["msgInfo"] = msgInfo.ToJsonString(),
+            ["imei"] = session.Material.Imei,
+        };
+
+        if (isGroup)
+        {
+            fwdPayload["grid"] = cleanTarget;
+            fwdPayload["visibility"] = 0;
+        }
+        else
+        {
+            fwdPayload["toId"] = cleanTarget;
+        }
+
+        string encryptedFwd = ZaloCipher.EncodeAes(session.Material.SecretKey, fwdPayload.ToJsonString());
+        string fwdPath = $"{(isGroup ? "/api/group/forward" : "/api/message/forward")}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+
+        using HttpResponseMessage fwdResp = await http.RequestWithFailoverAsync(
+            "file",
+            fileHost,
+            fwdPath,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedFwd)]),
+            ct: ct).ConfigureAwait(false);
+
+        JsonNode? fwdJson = await ZaloHttpClient.ReadJsonAsync(fwdResp, ct).ConfigureAwait(false);
+        JsonNode? fwdRoot = EndpointSupport.UnwrapDecrypt(fwdJson, session.Material.SecretKey);
+        int fwdErr = fwdRoot?["error_code"]?.GetValue<int>() ?? fwdJson?["error_code"]?.GetValue<int>() ?? 0;
+        if (fwdErr != 0)
+        {
+            throw new ZaloApiException(GetPropString(fwdRoot, "error_message") ?? GetPropString(fwdJson, "error_message") ?? $"SendVoice forward failed ({fwdErr})", fwdErr);
+        }
+
+        JsonNode? fwdData = fwdRoot?["data"] ?? fwdRoot ?? fwdJson?["data"] ?? fwdJson;
+        string msgId = GetPropString(fwdData, "msgId")
+                    ?? GetPropString(fwdData, "message_id")
+                    ?? clientIdStr;
+
+        return new ZaloSendResult(msgId, clientIdStr);
+    }
+
+    /// <summary>
+    /// Sends a video message (<c>msgType = 5</c>) to a 1-on-1 or group conversation via <c>/api/*/forward</c>.
+    /// </summary>
+    public static async Task<ZaloSendResult> SendVideoAsync(
+        ZaloHttpClient http,
+        ZaloSession session,
+        string threadId,
+        ZaloThreadType threadType,
+        ZaloSendVideoOptions options,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.VideoUrl);
+        ArgumentException.ThrowIfNullOrWhiteSpace(options.ThumbnailUrl);
+
+        bool isGroup = threadType == ZaloThreadType.Group;
+        string cleanTarget = threadId.Trim();
+        if (isGroup && cleanTarget.StartsWith("group_", StringComparison.OrdinalIgnoreCase))
+        {
+            cleanTarget = cleanTarget["group_".Length..];
+        }
+
+        long fileSize = options.FileSize;
+        if (fileSize <= 0)
+        {
+            try
+            {
+                using HttpResponseMessage headResp = await http.RequestAsync(options.VideoUrl, HttpMethod.Head, origin: "", ct: ct).ConfigureAwait(false);
+                if (headResp.IsSuccessStatusCode && headResp.Content.Headers.ContentLength is { } contentLen)
+                {
+                    fileSize = contentLen;
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+                fileSize = 0;
+            }
+        }
+
+        long clientId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        string clientIdStr = clientId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
+        JsonObject msgInfo = new()
+        {
+            ["videoUrl"] = options.VideoUrl,
+            ["thumbUrl"] = options.ThumbnailUrl,
+            ["duration"] = options.DurationMs,
+            ["width"] = options.Width > 0 ? options.Width : 1280,
+            ["height"] = options.Height > 0 ? options.Height : 720,
+            ["fileSize"] = fileSize,
+            ["properties"] = new JsonObject
+            {
+                ["color"] = -1,
+                ["size"] = -1,
+                ["type"] = 1003,
+                ["subType"] = 0,
+                ["ext"] = new JsonObject
+                {
+                    ["sSrcType"] = -1,
+                    ["sSrcStr"] = "",
+                    ["msg_warning_type"] = 0,
+                },
+            },
+            ["title"] = options.Caption ?? "",
+        };
+
+        JsonObject fwdPayload = new()
+        {
+            ["clientId"] = clientIdStr,
+            ["ttl"] = options.TtlMs,
+            ["zsource"] = 704,
+            ["msgType"] = 5,
+            ["msgInfo"] = msgInfo.ToJsonString(),
+            ["imei"] = session.Material.Imei,
+        };
+
+        if (isGroup)
+        {
+            fwdPayload["grid"] = cleanTarget;
+            fwdPayload["visibility"] = 0;
+        }
+        else
+        {
+            fwdPayload["toId"] = cleanTarget;
+        }
+
+        string fileHost = GetHost(session, "file", DefaultFileHost);
+        string encryptedFwd = ZaloCipher.EncodeAes(session.Material.SecretKey, fwdPayload.ToJsonString());
+        string fwdPath = $"{(isGroup ? "/api/group/forward" : "/api/message/forward")}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+
+        using HttpResponseMessage fwdResp = await http.RequestWithFailoverAsync(
+            "file",
+            fileHost,
+            fwdPath,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedFwd)]),
+            ct: ct).ConfigureAwait(false);
+
+        JsonNode? fwdJson = await ZaloHttpClient.ReadJsonAsync(fwdResp, ct).ConfigureAwait(false);
+        JsonNode? fwdRoot = EndpointSupport.UnwrapDecrypt(fwdJson, session.Material.SecretKey);
+        int fwdErr = fwdRoot?["error_code"]?.GetValue<int>() ?? fwdJson?["error_code"]?.GetValue<int>() ?? 0;
+        if (fwdErr != 0)
+        {
+            throw new ZaloApiException(GetPropString(fwdRoot, "error_message") ?? GetPropString(fwdJson, "error_message") ?? $"SendVideo failed ({fwdErr})", fwdErr);
+        }
+
+        JsonNode? fwdData = fwdRoot?["data"] ?? fwdRoot ?? fwdJson?["data"] ?? fwdJson;
+        string msgId = GetPropString(fwdData, "msgId")
+                    ?? GetPropString(fwdData, "message_id")
+                    ?? clientIdStr;
+
+        return new ZaloSendResult(msgId, clientIdStr);
+    }
+
 }

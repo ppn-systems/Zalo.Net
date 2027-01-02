@@ -1,4 +1,4 @@
-﻿// Copyright (c) 2026 PPN Corporation. All rights reserved.
+// Copyright (c) 2026 PPN Corporation. All rights reserved.
 // Licensed under the Apache License, Version 2.0.
 
 using System;
@@ -105,4 +105,35 @@ public sealed class CookieStoreTests
     [Fact]
     public void FromJson_InvalidJson_ThrowsJsonException()
         => _ = Assert.ThrowsAny<JsonException>(() => CookieStore.FromJson("Invalid { Json ]"));
+
+    [Fact]
+    public void SeedZpwSek_SeedsBothDomains_AndIgnoresExpiredSentinel()
+    {
+        CookieStore store = new();
+        store.SeedZpwSek("EXPIRED");
+        Assert.Null(store.GetEffectiveZpwSek());
+
+        store.SeedZpwSek("sek-token-123");
+        Assert.Equal("sek-token-123", store.GetEffectiveZpwSek());
+        Assert.Contains("zpw_sek=sek-token-123", store.GetCookieHeader("https://chat.zalo.me"), StringComparison.Ordinal);
+        Assert.Contains("zpw_sek=sek-token-123", store.GetCookieHeader("https://wpa.zaloapp.com"), StringComparison.Ordinal);
+        Assert.Contains("zpw_sek=sek-token-123", store.GetAllCookiesHeader(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AddCookies_ParsesExpiresWithComma_CrossSubdomain_AndMaxAgeZeroEviction()
+    {
+        CookieStore store = new();
+        store.AddCookies("https://id.zalo.me/account/checksession",
+        [
+            "zpsid=web-sid-999; Domain=.chat.zalo.me; Path=/; Expires=Wed, 18 Mar 2037 09:00:00 GMT; Secure; HttpOnly",
+            "zpw_sek=sek-web-123; Domain=.zalo.me; Path=/; Expires=Wed, 18 Mar 2037 09:00:00 GMT; Secure; HttpOnly",
+        ]);
+
+        Assert.Contains("zpsid=web-sid-999", store.GetCookieHeader("https://chat.zalo.me"), StringComparison.Ordinal);
+        Assert.Equal("sek-web-123", store.GetEffectiveZpwSek());
+
+        store.AddCookies("https://id.zalo.me/logout", ["zpsid=deleted; Domain=.chat.zalo.me; Path=/; Max-Age=0"]);
+        Assert.DoesNotContain("zpsid=", store.GetCookieHeader("https://chat.zalo.me"), StringComparison.Ordinal);
+    }
 }

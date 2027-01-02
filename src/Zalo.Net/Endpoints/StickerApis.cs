@@ -22,7 +22,7 @@ namespace Zalo.Net.Endpoints;
 /// <summary>
 /// Endpoint helpers for sending, searching, suggesting, and browsing Zalo stickers.
 /// </summary>
-public static class StickerApis
+public static partial class StickerApis
 {
     private static readonly long[] s_legacyNonCharPacks = [0, 50, 10788, 11190, 11984, 11998, 12002, 12003, 12024, 12658];
 
@@ -37,17 +37,13 @@ public static class StickerApis
         ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
 
         bool isGroup = type == ZaloThreadType.Group;
+        string serviceKey = isGroup ? "group" : "chat";
         string endpointHost = isGroup
             ? (session.ServiceMap.TryGetValue("group", out string[]? gHosts) && gHosts.Length > 0 ? gHosts[0] : ZaloConstants.Hosts.Group)
             : (session.ServiceMap.TryGetValue("chat", out string[]? cHosts) && cHosts.Length > 0 ? cHosts[0] : ZaloConstants.Hosts.Chat);
 
-        if (!endpointHost.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-        {
-            endpointHost = $"https://{endpointHost}";
-        }
-
         string path = isGroup ? "/api/group/sticker" : "/api/message/sticker";
-        string url = $"{endpointHost.TrimEnd('/')}{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&nretry=0";
+        string pathAndQuery = $"{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&nretry=0";
 
         long clientId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         JsonObject payload = new()
@@ -62,7 +58,7 @@ public static class StickerApis
 
         if (isGroup)
         {
-            payload["grid"] = threadId;
+            payload["grid"] = UndoApis.CleanGroupId(threadId);
         }
         else
         {
@@ -75,25 +71,29 @@ public static class StickerApis
             throw new ZaloApiException("Mã hóa tham số gửi sticker thất bại.");
         }
 
-        Dictionary<string, string> formBody = new()
-        {
-            ["params"] = encryptedParams
-        };
-
-        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, new FormUrlEncodedContent(formBody), ct: ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            serviceKey,
+            endpointHost,
+            pathAndQuery,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
 
         if (!resp.IsSuccessStatusCode)
         {
-            throw new ZaloApiException($"Gửi sticker thất bại với mã HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
+            throw new ZaloApiException($"Gửi sticker thất bại với mã HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}")
+            {
+                HttpStatus = (int)resp.StatusCode
+            };
         }
 
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
         int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? -1;
         if (errorCode != 0)
         {
             string msg = root?["error_message"]?.GetValue<string>() ?? json?["error_message"]?.GetValue<string>() ?? "Không rõ nguyên nhân";
-            throw new ZaloApiException($"Zalo Server báo lỗi gửi sticker ({errorCode}): {msg}");
+            throw new ZaloApiException($"Zalo Server báo lỗi gửi sticker ({errorCode}): {msg}", errorCode);
         }
 
         if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.Message.StickerSent))
@@ -259,7 +259,7 @@ public static class StickerApis
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("sticker", primaryHost, pathAndQuery, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
 
         if ((root?["data"]?["keywords"] ?? root?["keywords"]) is not JsonArray keywordsArr)
         {
@@ -414,7 +414,7 @@ public static class StickerApis
                 string path = $"/api/message/sticker/suggest/stickers?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
                 using HttpResponseMessage resp = await http.RequestWithFailoverAsync("sticker", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
                 JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-                JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+                JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
                 JsonArray? arr = (root?["data"]?["sugg_sticker"] ?? root?["sugg_sticker"]) as JsonArray;
                 MergeStickerArray(arr, weight, scoreMap);
             }
@@ -435,7 +435,7 @@ public static class StickerApis
                 string path = $"/api/message/sticker/search?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
                 using HttpResponseMessage resp = await http.RequestWithFailoverAsync("sticker", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
                 JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-                JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+                JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
                 JsonArray? arr = (root?["data"] ?? root) as JsonArray;
                 MergeStickerArray(arr, weight, scoreMap);
             }
@@ -468,13 +468,13 @@ public static class StickerApis
                 continue;
             }
 
-            int sid = ParseInt(it["sticker_id"] ?? it["id"]);
+            int sid = EndpointSupport.ReadInt(it["sticker_id"] ?? it["id"]);
             if (sid <= 0)
             {
                 continue;
             }
-            int cid = ParseInt(it["cate_id"] ?? it["cateId"]);
-            int stype = ParseInt(it["type"], 7);
+            int cid = EndpointSupport.ReadInt(it["cate_id"] ?? it["cateId"]);
+            int stype = EndpointSupport.ReadInt(it["type"], 7);
 
             if (scoreMap.TryGetValue(sid, out (int CateId, int Type, int Score) existing))
             {
@@ -505,7 +505,7 @@ public static class StickerApis
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("sticker", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
         JsonNode? data = root?["data"] ?? root;
 
         HashSet<long> excludedIds = new();
@@ -513,7 +513,7 @@ public static class StickerApis
         {
             foreach (JsonNode? idNode in exArr)
             {
-                long exId = ParseLong(idNode);
+                long exId = EndpointSupport.ReadLong(idNode);
                 if (exId > 0)
                 {
                     _ = excludedIds.Add(exId);
@@ -555,7 +555,7 @@ public static class StickerApis
             {
                 continue;
             }
-            long id = ParseLong(item["id"]);
+            long id = EndpointSupport.ReadLong(item["id"]);
             if (id <= 0 || excludedIds.Contains(id))
             {
                 continue;
@@ -565,7 +565,7 @@ public static class StickerApis
             {
                 continue;
             }
-            int totalImage = ParseInt(item["totalImage"], 16);
+            int totalImage = EndpointSupport.ReadInt(item["totalImage"], 16);
             string iconUrl = (item["iconUrl"]?.GetValue<string>() ?? item["thumbImg"]?.GetValue<string>() ?? "")
                 .Replace("http://", "https://", StringComparison.OrdinalIgnoreCase);
 
@@ -605,7 +605,7 @@ public static class StickerApis
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("sticker", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
         if ((root?["data"] ?? root) is not JsonArray arr)
         {
             return [];
@@ -620,88 +620,16 @@ public static class StickerApis
             {
                 continue;
             }
-            int sid = ParseInt(it["id"] ?? it["stickerId"]);
+            int sid = EndpointSupport.ReadInt(it["id"] ?? it["stickerId"]);
             if (sid <= 0)
             {
                 continue;
             }
-            int cid = ParseInt(it["cateId"], cateId);
-            int stype = ParseInt(it["type"], 7);
+            int cid = EndpointSupport.ReadInt(it["cateId"], cateId);
+            int stype = EndpointSupport.ReadInt(it["type"], 7);
             items.Add(new ZaloStickerItem(sid, cid, stype, $"{prefix} #{i + 1}"));
         }
 
         return items;
-    }
-
-    internal static JsonNode? UnwrapDecrypt(JsonNode? node, string secretKey)
-    {
-        if (node is null)
-        {
-            return null;
-        }
-
-        if (node["data"] is JsonValue dataVal && dataVal.TryGetValue(out string? encStr) && !string.IsNullOrWhiteSpace(encStr))
-        {
-            string trimmed = encStr.Trim();
-            if ((trimmed.StartsWith('{') && trimmed.EndsWith('}')) || (trimmed.StartsWith('[') && trimmed.EndsWith(']')))
-            {
-                try { return JsonNode.Parse(trimmed); } catch { /* decrypt below */ }
-            }
-
-            if (!string.IsNullOrEmpty(secretKey))
-            {
-                try
-                {
-                    string? dec = ZaloCipher.DecodeAes(secretKey, trimmed);
-                    if (!string.IsNullOrWhiteSpace(dec))
-                    {
-                        return JsonNode.Parse(dec);
-                    }
-                }
-                catch { /* ignore */ }
-            }
-        }
-
-        return node;
-    }
-
-    private static int ParseInt(JsonNode? node, int fallback = 0)
-    {
-        if (node is JsonValue v)
-        {
-            if (v.TryGetValue(out int i))
-            {
-                return i;
-            }
-            if (v.TryGetValue(out long l))
-            {
-                return (int)l;
-            }
-            if (v.TryGetValue(out string? s) && int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
-            {
-                return parsed;
-            }
-        }
-        return fallback;
-    }
-
-    private static long ParseLong(JsonNode? node, long fallback = 0)
-    {
-        if (node is JsonValue v)
-        {
-            if (v.TryGetValue(out long l))
-            {
-                return l;
-            }
-            if (v.TryGetValue(out int i))
-            {
-                return i;
-            }
-            if (v.TryGetValue(out string? s) && long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed))
-            {
-                return parsed;
-            }
-        }
-        return fallback;
     }
 }
