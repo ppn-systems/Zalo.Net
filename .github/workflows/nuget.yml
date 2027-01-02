@@ -59,13 +59,13 @@ jobs:
           fi
 
       - name: Restore dependencies
-        run: dotnet restore Zalo.Net.slnx
+        run: dotnet restore src/Zalo.Net.slnx
 
       - name: Build
-        run: dotnet build Zalo.Net.slnx --configuration Release --no-restore /p:Version=${{ env.VERSION }}
+        run: dotnet build src/Zalo.Net.slnx --configuration Release --no-restore /p:Version=${{ env.VERSION }}
 
       - name: Pack
-        run: dotnet pack Zalo.Net.slnx --configuration Release --no-build --output ./out /p:Version=${{ env.VERSION }}
+        run: dotnet pack src/Zalo.Net.slnx --configuration Release --no-build --output ./out /p:Version=${{ env.VERSION }}
 
       - name: Verify package exists
         shell: bash
