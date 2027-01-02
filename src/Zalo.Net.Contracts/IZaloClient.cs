@@ -26,6 +26,33 @@ public interface IZaloClient : IDisposable
     /// </summary>
     event EventHandler<ZaloFriendEvent>? FriendEventReceived { add { } remove { } }
 
+    /// <summary>
+    /// Occurs when a group membership or metadata control event arrives over WebSocket; see
+    /// <see cref="ZaloGroupEvent"/>. An implementation that does not provide this event never raises it.
+    /// </summary>
+    event EventHandler<ZaloGroupEvent>? GroupEventReceived { add { } remove { } }
+
+    /// <summary>Occurs when a message is recalled/undone in a conversation.</summary>
+    event EventHandler<ZaloUndoEvent>? MessageUndone { add { } remove { } }
+
+    /// <summary>Occurs when an emoji reaction is received on a message (<c>cmd 610/611/612</c>).</summary>
+    event EventHandler<ZaloReactionEvent>? ReactionReceived { add { } remove { } }
+
+    /// <summary>Occurs when a user starts typing in a conversation (<c>cmd 602</c>).</summary>
+    event EventHandler<ZaloTypingEvent>? TypingReceived { add { } remove { } }
+
+    /// <summary>Occurs when a delivery or seen receipt arrives (<c>cmd 502/522</c>).</summary>
+    event EventHandler<ZaloReceiptEvent>? ReceiptReceived { add { } remove { } }
+
+    /// <summary>Occurs when conversation mute, archive, or 1-on-1 pin state syncs from another device.</summary>
+    event EventHandler<ZaloConversationSyncEvent>? ConversationSyncReceived { add { } remove { } }
+
+    /// <summary>Occurs when a mobile-to-Web/PC message sync control event arrives (<c>transfer_sync2</c>, <c>transfer_msg</c>, <c>syncmsgmb</c>).</summary>
+    event EventHandler<ZaloSyncControlEvent>? SyncEventReceived { add { } remove { } }
+
+    /// <summary>Occurs when an inbound VoIP call signaling event arrives (<c>act_type "voip"</c>).</summary>
+    event EventHandler<ZaloVoipEvent>? VoipEventReceived { add { } remove { } }
+
     /// <summary>Occurs when the session connection status changes.</summary>
     event EventHandler<ZaloSessionStatusChanged>? StatusChanged;
 
@@ -387,4 +414,242 @@ public interface IZaloClient : IDisposable
     /// <summary>Resets the hidden conversations PIN.</summary>
     Task ResetHiddenConversPinAsync(ZaloSession session, CancellationToken ct = default)
         => Task.CompletedTask;
+
+    // ─── Group 6: Group Members, Polls, Pins, Voice, Archive & ID Resolution ─
+
+    /// <summary>Fetches detailed group metadata and member IDs (<c>POST /api/group/getmg-v2</c>).</summary>
+    Task<ZaloGroupDetail?> GetGroupInfoAsync(ZaloSession session, string groupId, CancellationToken ct = default)
+        => Task.FromResult<ZaloGroupDetail?>(null);
+
+    /// <summary>Fetches detailed group metadata for multiple groups (<c>POST /api/group/getmg-v2</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloGroupDetail>> GetGroupInfosAsync(ZaloSession session, System.Collections.Generic.IReadOnlyList<string> groupIds, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloGroupDetail>>([]);
+
+    /// <summary>Fetches all members of a group with display names, avatars, and roles (<c>getmg-v2</c> + <c>/api/social/group/members</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloGroupMember>> GetGroupMembersAsync(ZaloSession session, string groupId, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloGroupMember>>([]);
+
+    /// <summary>Adds one or more new options to an existing group poll (<c>GET /api/poll/option/add</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloPollOption>> AddPollOptionsAsync(ZaloSession session, long pollId, System.Collections.Generic.IReadOnlyList<string> newOptions, long[]? votedOptionIds = null, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloPollOption>>([]);
+
+    /// <summary>Pins a message in a 1-on-1 or group conversation and returns the created board topic ID.</summary>
+    Task<string> PinMessageAsync(ZaloSession session, string threadId, ZaloThreadType threadType, ZaloPinMessageOptions message, CancellationToken ct = default)
+        => Task.FromResult(string.Empty);
+
+    /// <summary>Unpins a pinned message topic from a 1-on-1 or group conversation.</summary>
+    Task UnpinMessageAsync(ZaloSession session, string threadId, ZaloThreadType threadType, string topicId, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Lists pinned message topics in a 1-on-1 or group conversation.</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloPinnedMessageTopic>> GetPinnedMessagesAsync(ZaloSession session, string threadId, ZaloThreadType threadType, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloPinnedMessageTopic>>([]);
+
+    /// <summary>Uploads and sends a voice message (AAC/M4A/AMR) to a user or group thread.</summary>
+    Task<ZaloSendResult> SendVoiceAsync(ZaloSession session, string threadId, ZaloThreadType threadType, byte[] voiceBytes, string fileName = "voice.aac", long durationSeconds = 1, string? mimeType = null, CancellationToken ct = default)
+        => throw new NotSupportedException();
+
+    /// <summary>Fetches the archived ("Khác") conversation list (<c>GET /api/archivedchat/list</c>).</summary>
+    Task<ZaloArchivedChatSnapshot> GetArchivedChatsAsync(ZaloSession session, long version = 0, CancellationToken ct = default)
+        => Task.FromResult(new ZaloArchivedChatSnapshot(0, null));
+
+    /// <summary>Moves a conversation between "Ưu tiên" and "Khác" (<c>POST /api/archivedchat/update</c>).</summary>
+    Task<ZaloArchivedChatUpdateResult> SetArchivedChatAsync(ZaloSession session, string threadId, ZaloThreadType threadType, bool archive, long version = 0, CancellationToken ct = default)
+        => Task.FromResult(new ZaloArchivedChatUpdateResult(0, false));
+
+    /// <summary>Fetches account privacy and inbox settings (<c>GET /api/setting/me</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyDictionary<string, int>> GetSettingsAsync(ZaloSession session, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyDictionary<string, int>>(new System.Collections.Generic.Dictionary<string, int>());
+
+    /// <summary>Fetches batch social profiles for multiple user IDs (<c>POST /api/social/friend/getprofiles/v2</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloUserProfile>> GetFriendProfilesV2Async(ZaloSession session, System.Collections.Generic.IReadOnlyList<string> userIds, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloUserProfile>>([]);
+
+    /// <summary>Fetches the authenticated account's avatar history (<c>GET /api/social/avatar-list</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<string>> GetAvatarListAsync(ZaloSession session, int page = 1, int count = 50, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<string>>([]);
+
+    /// <summary>Encrypts local noise UIDs into global noised IDs (<c>GET /api/gid/encrypt</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyDictionary<string, string>> EncryptGlobalIdsAsync(ZaloSession session, System.Collections.Generic.IReadOnlyList<string> localUids, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyDictionary<string, string>>(new System.Collections.Generic.Dictionary<string, string>());
+
+    /// <summary>Decrypts global noised IDs into canonical numeric UIDs (<c>GET /api/gid/decrypt</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyDictionary<string, string>> DecryptGlobalIdsAsync(ZaloSession session, System.Collections.Generic.IReadOnlyList<string> globalUids, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyDictionary<string, string>>(new System.Collections.Generic.Dictionary<string, string>());
+
+    /// <summary>Resolves friend and group IDs between local and global noised IDs (<c>GET /api/znoise</c>).</summary>
+    Task<ZaloNoiseIdMap> ResolveZNoiseIdsAsync(ZaloSession session, System.Collections.Generic.IReadOnlyList<string>? friendIds = null, System.Collections.Generic.IReadOnlyList<string>? groupIds = null, CancellationToken ct = default)
+        => Task.FromResult(new ZaloNoiseIdMap(new System.Collections.Generic.Dictionary<string, string>(), new System.Collections.Generic.Dictionary<string, string>()));
+
+    /// <summary>Fetches the authenticated account's full profile (<c>GET /api/social/profile/me-v2</c>).</summary>
+    Task<ZaloAccountInfo> FetchAccountInfoAsync(ZaloSession session, CancellationToken ct = default)
+        => Task.FromResult(new ZaloAccountInfo(session?.Uid ?? "", ""));
+
+    /// <summary>Finds a Zalo user by <c>@username</c> (<c>GET /api/friend/search/by-user-name</c>).</summary>
+    Task<ZaloUserProfile> FindUserByUsernameAsync(ZaloSession session, string username, CancellationToken ct = default)
+        => Task.FromResult(new ZaloUserProfile("", username, null));
+
+    /// <summary>Gets friend QR code URLs for one or more user IDs (<c>POST /api/friend/mget-qr</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyDictionary<string, string>> GetUserQrUrlsAsync(ZaloSession session, System.Collections.Generic.IReadOnlyList<string> userIds, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyDictionary<string, string>>(new System.Collections.Generic.Dictionary<string, string>());
+
+    /// <summary>Gets shared group IDs between the account and the specified friend(s) (<c>POST /api/friend/group/related</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IReadOnlyList<string>>> GetRelatedFriendGroupsAsync(ZaloSession session, System.Collections.Generic.IReadOnlyList<string> friendIds, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyDictionary<string, System.Collections.Generic.IReadOnlyList<string>>>(new System.Collections.Generic.Dictionary<string, System.Collections.Generic.IReadOnlyList<string>>());
+
+    /// <summary>Gets currently online friends (<c>GET /api/social/friend/onlines</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloFriendOnlineEntry>> GetFriendOnlinesAsync(ZaloSession session, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloFriendOnlineEntry>>([]);
+
+    /// <summary>Gets all hidden conversations (<c>GET /api/hiddenconvers/get-all</c>).</summary>
+    Task<ZaloHiddenConversationsSnapshot> GetHiddenConversationsAsync(ZaloSession session, CancellationToken ct = default)
+        => Task.FromResult(new ZaloHiddenConversationsSnapshot("", []));
+
+    /// <summary>Gets conversations with auto-delete (disappearing messages) enabled (<c>GET /api/conv/autodelete/getConvers</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloAutoDeleteConversation>> GetAutoDeleteConversationsAsync(ZaloSession session, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloAutoDeleteConversation>>([]);
+
+    /// <summary>Sends a video message to a 1-on-1 or group thread (<c>POST /api/*/forward</c> <c>msgType=5</c>).</summary>
+    Task<ZaloSendResult> SendVideoAsync(ZaloSession session, string threadId, ZaloThreadType threadType, ZaloSendVideoOptions options, CancellationToken ct = default)
+        => throw new NotSupportedException();
+
+    /// <summary>Lists pending group invitations in the account's invite box (<c>GET /api/group/inv-box/list</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloGroupInvitation>> GetGroupInviteBoxListAsync(ZaloSession session, int page = 0, int count = 12, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloGroupInvitation>>([]);
+
+    /// <summary>Accepts and joins a pending group invitation (<c>GET /api/group/inv-box/join</c>).</summary>
+    Task JoinGroupInviteBoxAsync(ZaloSession session, string groupId, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Deletes (and optionally blocks) one or more pending group invitations (<c>GET /api/group/inv-box/mdel-inv</c>).</summary>
+    Task DeleteGroupInviteBoxAsync(ZaloSession session, System.Collections.Generic.IReadOnlyList<string> groupIds, bool blockFutureInvites = false, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Uploads and sends an original uncompressed HD photo (<c>photo_original/upload</c> + <c>photo_original/send</c>).</summary>
+    Task<ZaloSendResult> SendOriginalPhotoAsync(ZaloSession session, string threadId, ZaloThreadType threadType, byte[] imageBytes, string fileName, string? caption = null, ZaloMediaAlbumLayout? albumLayout = null, CancellationToken ct = default)
+        => throw new NotSupportedException();
+
+    /// <summary>Requests mobile-to-client message sync (<c>/api/message/pull_mobile_msg</c>).</summary>
+    Task<string> RequestMessageSyncAsync(ZaloSession session, string publicKey = "", string tempKey = "", string deviceName = "Web", CancellationToken ct = default)
+        => Task.FromResult("{}");
+
+    /// <summary>Cancels an active mobile message sync (<c>/api/message/cancel_pull_mobile_msg</c>).</summary>
+    Task CancelMessageSyncAsync(ZaloSession session, string publicKey = "", string deviceName = "Web", CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Deletes the mobile sync snapshot after download (<c>/api/message/delete_snapshot_mobile_msg</c>).</summary>
+    Task DeleteMessageSyncSnapshotAsync(ZaloSession session, string publicKey = "", CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Confirms or declines a sync message session (<c>POST /api/syncmsg/confirm</c>).</summary>
+    Task ConfirmMessageSyncAsync(ZaloSession session, string syncId, bool confirmed = true, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Sends a Sync V2 request over the active WebSocket (<c>cmd 590</c>) and returns the raw JSON acknowledgement.</summary>
+    Task<string> SendSyncV2RequestAsync(ZaloSyncV2RequestOptions options, TimeSpan? timeout = null, CancellationToken ct = default)
+        => throw new NotSupportedException();
+
+    /// <summary>Disposes a Sync V2 session over the active WebSocket (<c>cmd 591</c>).</summary>
+    Task DisposeSyncV2SessionAsync(string syncId, int reason = 1, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Wakes up the phone for an existing Sync V2 session over the active WebSocket (<c>cmd 592</c>).</summary>
+    Task WakeSyncV2SessionAsync(string syncId, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Gets conversations with auto-delete enabled (<c>GET /api/conv/autodelete/getConvers</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloAutoDeleteConversation>> GetAutoDeleteChatAsync(ZaloSession session, CancellationToken ct = default)
+        => this.GetAutoDeleteConversationsAsync(session, ct);
+
+    /// <summary>Gets the friend QR code URL for a single user (<c>POST /api/friend/mget-qr</c>).</summary>
+    Task<string?> GetUserQrAsync(ZaloSession session, string userId, CancellationToken ct = default)
+        => Task.FromResult<string?>(null);
+
+    /// <summary>Gets close friends (<c>GET /api/social/friend/getclosedfriends</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloUserProfile>> GetCloseFriendsAsync(ZaloSession session, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloUserProfile>>([]);
+
+    /// <summary>Changes the authenticated account's avatar (<c>POST /api/profile/upavatar</c>).</summary>
+    Task ChangeAccountAvatarAsync(ZaloSession session, byte[] imageBytes, string fileName = "avatar.jpg", int width = 0, int height = 0, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Deletes one or more avatars from the account's avatar history (<c>GET /api/social/del-avatars</c>).</summary>
+    Task DeleteAvatarAsync(ZaloSession session, System.Collections.Generic.IReadOnlyList<string> photoIds, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Reuses a previously uploaded avatar by photo ID (<c>GET /api/social/reuse-avatar</c>).</summary>
+    Task ReuseAvatarAsync(ZaloSession session, string photoId, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Updates the authenticated account's bio/status text (<c>POST /api/social/profile/status</c>).</summary>
+    Task UpdateProfileBioAsync(ZaloSession session, string bioText, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Gets linked master/companion devices (<c>GET /api/devices/linked</c>).</summary>
+    Task<ZaloLinkedDevicesSnapshot> GetListDeviceAsync(ZaloSession session, CancellationToken ct = default)
+        => Task.FromResult(new ZaloLinkedDevicesSnapshot("", 0, 0));
+
+    /// <summary>Sends a session keep-alive request (<c>GET /keepalive</c>) and returns the config version.</summary>
+    Task<long> KeepAliveAsync(ZaloSession session, CancellationToken ct = default)
+        => Task.FromResult(0L);
+
+    /// <summary>Logs out the current web session on <c>id.zalo.me</c>.</summary>
+    Task<bool> LogoutAsync(ZaloSession session, CancellationToken ct = default)
+        => Task.FromResult(false);
+
+    /// <summary>Gets details of a specific group invitation in the invite box (<c>GET /api/group/inv-box/inv-info</c>).</summary>
+    Task<ZaloGroupInvitation?> GetGroupInviteBoxInfoAsync(ZaloSession session, string groupId, int mpage = 1, int mcount = 10, CancellationToken ct = default)
+        => Task.FromResult<ZaloGroupInvitation?>(null);
+
+    /// <summary>Changes a group's avatar (<c>POST /api/group/upavatar</c>).</summary>
+    Task ChangeGroupAvatarAsync(ZaloSession session, string groupId, byte[] imageBytes, string fileName = "avatar.jpg", int width = 0, int height = 0, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Invites a user to one or more groups (<c>GET /api/group/invite/multi</c>).</summary>
+    Task InviteUserToGroupsAsync(ZaloSession session, string userId, System.Collections.Generic.IReadOnlyList<string> groupIds, CancellationToken ct = default)
+        => Task.CompletedTask;
+
+    /// <summary>Gets accepted and rejected member UIDs for a reminder (<c>GET /api/board/topic/listResponseEvent</c>).</summary>
+    Task<ZaloReminderResponses> GetReminderResponsesAsync(ZaloSession session, string reminderId, CancellationToken ct = default)
+        => Task.FromResult(new ZaloReminderResponses([], []));
+
+    /// <summary>Gets Giphy GIF categories (<c>GET /api/message/giphy/cates</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloGiphyCategory>> GetGiphyCategoriesAsync(ZaloSession session, int offset = 0, int limit = 10, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloGiphyCategory>>([]);
+
+    /// <summary>Gets Giphy GIF keyword dictionaries (<c>GET /api/message/giphy/dicts</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloGiphyDictionaryEntry>> GetGiphyDictionariesAsync(ZaloSession session, int offset = 0, int limit = 10, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloGiphyDictionaryEntry>>([]);
+
+    /// <summary>Gets trending Giphy GIFs (<c>GET /api/message/giphy/trending</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloGiphyGif>> GetGiphyTrendingAsync(ZaloSession session, int offset = 0, int limit = 10, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloGiphyGif>>([]);
+
+    /// <summary>Searches Giphy GIFs by keyword (<c>GET /api/message/giphy/search</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloGiphyGif>> SearchGiphyGifsAsync(ZaloSession session, string keyword, int offset = 0, int limit = 10, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloGiphyGif>>([]);
+
+    /// <summary>Gets the legacy Tenor sticker mapping (<c>GET /api/message/sticker/tenor/mapping</c>).</summary>
+    Task<System.Collections.Generic.IReadOnlyList<ZaloTenorSticker>> GetTenorStickerMappingAsync(ZaloSession session, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<ZaloTenorSticker>>([]);
+
+    /// <summary>Sends a raw VoIP signaling command to <c>/api/voicecall/*</c> and returns the normalized JSON object string.</summary>
+    Task<string> SendVoipSignalAsync(ZaloSession session, ZaloVoipSignalCommand command, string payloadJson = "{}", CancellationToken ct = default)
+        => throw new NotSupportedException();
+
+    /// <summary>Initiates a 1-on-1 VoIP call (<c>/api/voicecall/requestcall</c>).</summary>
+    Task<string> RequestVoipCallAsync(ZaloSession session, string calleeId, ZaloCallType callType = ZaloCallType.DirectAudio, long callId = 0, string codecJson = "[]", CancellationToken ct = default)
+        => throw new NotSupportedException();
+
+    /// <summary>Sends incoming ringing acknowledgement (<c>/api/voicecall/ringring</c>).</summary>
+    Task<string> RingVoipCallAsync(ZaloSession session, string callerId, long callId, CancellationToken ct = default)
+        => throw new NotSupportedException();
+
+    /// <summary>Cancels an outgoing 1-on-1 VoIP call (<c>/api/voicecall/cancel</c>).</summary>
+    Task<string> CancelVoipCallAsync(ZaloSession session, string targetUserId, long callId, ZaloCallType callType = ZaloCallType.DirectAudio, CancellationToken ct = default)
+        => throw new NotSupportedException();
+
+    /// <summary>Ends an active 1-on-1 VoIP call (<c>/api/voicecall/endcall</c>).</summary>
+    Task<string> EndVoipCallAsync(ZaloSession session, string targetUserId, long callId, CancellationToken ct = default)
+        => throw new NotSupportedException();
 }

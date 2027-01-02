@@ -62,29 +62,266 @@ public sealed class CookieStore
     }
 
     /// <summary>
+    /// Associates <paramref name="material"/> with an existing <see cref="CookieStore"/> in the session cache.
+    /// </summary>
+    public static void BindMaterial(ZaloSessionMaterial material, CookieStore store)
+    {
+        ArgumentNullException.ThrowIfNull(material);
+        ArgumentNullException.ThrowIfNull(store);
+        s_materialCache.AddOrUpdate(material, store);
+    }
+
+    /// <summary>
+    /// Returns whether a <c>zpw_sek</c> token value is non-empty and not the <c>EXPIRED</c> sentinel.
+    /// </summary>
+    public static bool IsValidZpwSek(string? value)
+        => !string.IsNullOrWhiteSpace(value)
+        && !string.Equals(value.Trim(), "EXPIRED", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
     /// Gets the underlying <see cref="CookieContainer"/>.
     /// </summary>
     public CookieContainer Container => _jar;
 
     /// <summary>
-    /// Adds Set-Cookie response header strings to the cookie container.
+    /// Gets the active non-expired <c>zpw_sek</c> session token from the cookie jar, if present.
+    /// </summary>
+    public string? GetEffectiveZpwSek()
+    {
+        lock (_lock)
+        {
+            return this.GetEffectiveZpwSekLocked();
+        }
+    }
+
+    /// <summary>
+    /// Seeds a <c>zpw_sek</c> session token across both <c>.zalo.me</c> and <c>.zaloapp.com</c> domains.
+    /// </summary>
+    public void SeedZpwSek(string? zpwSek)
+    {
+        if (!IsValidZpwSek(zpwSek))
+        {
+            return;
+        }
+
+        lock (_lock)
+        {
+            this.SeedZpwSekLocked(zpwSek!.Trim());
+        }
+    }
+
+    private string? GetEffectiveZpwSekLocked()
+    {
+        string? effective = null;
+        foreach (Cookie c in _jar.GetAllCookies())
+        {
+            if (c.Expired || !string.Equals(c.Name, "zpw_sek", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            if (IsValidZpwSek(c.Value))
+            {
+                effective = c.Value.Trim();
+            }
+        }
+
+        return effective;
+    }
+
+    private void SeedZpwSekLocked(string trimmedSek)
+    {
+        try
+        {
+            _jar.Add(new Uri("https://chat.zalo.me"), new Cookie("zpw_sek", trimmedSek, "/", ".zalo.me")
+            {
+                Secure = true,
+                HttpOnly = true,
+            });
+            _jar.Add(new Uri("https://wpa.zaloapp.com"), new Cookie("zpw_sek", trimmedSek, "/", ".zaloapp.com")
+            {
+                Secure = true,
+                HttpOnly = true,
+            });
+        }
+        catch { /* ignore invalid cookie state */ }
+    }
+
+    /// <summary>
+    /// Adds Set-Cookie response header strings to the cookie container using RFC-6265 single-header parsing.
     /// </summary>
     public void AddCookies(string url, IEnumerable<string> setCookieHeaders)
     {
         ArgumentNullException.ThrowIfNull(setCookieHeaders);
 
+        Uri requestUri = new(url);
         lock (_lock)
         {
             foreach (string header in setCookieHeaders)
             {
-                try
-                {
-                    _jar.SetCookies(new Uri(url), header);
-                }
-                catch { /* ignore malformed set-cookie */ }
+                this.AddSingleSetCookieLocked(requestUri, header);
+            }
+
+            if (this.GetEffectiveZpwSekLocked() is { } sek)
+            {
+                this.SeedZpwSekLocked(sek);
             }
         }
     }
+
+    private void AddSingleSetCookieLocked(Uri requestUri, string header)
+    {
+        if (string.IsNullOrWhiteSpace(header))
+        {
+            return;
+        }
+
+        string[] parts = header.Split(';');
+        string nameValue = parts[0].Trim();
+        int eqIdx = nameValue.IndexOf('=', StringComparison.Ordinal);
+        if (eqIdx <= 0)
+        {
+            return;
+        }
+
+        string name = nameValue[..eqIdx].Trim();
+        string value = nameValue[(eqIdx + 1)..].Trim();
+        if (string.IsNullOrEmpty(name))
+        {
+            return;
+        }
+
+        string? domainAttr = null;
+        string path = "/";
+        bool secure = false;
+        bool httpOnly = false;
+        bool isExpired = false;
+        DateTime? expiresUtc = null;
+
+        for (int i = 1; i < parts.Length; i++)
+        {
+            string attr = parts[i].Trim();
+            if (attr.Length == 0)
+            {
+                continue;
+            }
+
+            int attrEq = attr.IndexOf('=', StringComparison.Ordinal);
+            if (attrEq < 0)
+            {
+                if (string.Equals(attr, "Secure", StringComparison.OrdinalIgnoreCase))
+                {
+                    secure = true;
+                }
+                else if (string.Equals(attr, "HttpOnly", StringComparison.OrdinalIgnoreCase))
+                {
+                    httpOnly = true;
+                }
+                continue;
+            }
+
+            string attrName = attr[..attrEq].Trim();
+            string attrVal = attr[(attrEq + 1)..].Trim();
+
+            if (string.Equals(attrName, "Domain", StringComparison.OrdinalIgnoreCase))
+            {
+                domainAttr = attrVal;
+            }
+            else if (string.Equals(attrName, "Path", StringComparison.OrdinalIgnoreCase))
+            {
+                path = string.IsNullOrEmpty(attrVal) ? "/" : attrVal;
+            }
+            else if (string.Equals(attrName, "Max-Age", StringComparison.OrdinalIgnoreCase)
+                && long.TryParse(attrVal, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out long maxAge))
+            {
+                if (maxAge <= 0)
+                {
+                    isExpired = true;
+                }
+                else
+                {
+                    expiresUtc = DateTime.UtcNow.AddSeconds(maxAge);
+                }
+            }
+            else if (string.Equals(attrName, "Expires", StringComparison.OrdinalIgnoreCase)
+                && DateTimeOffset.TryParse(attrVal, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out DateTimeOffset parsedExpires))
+            {
+                expiresUtc = parsedExpires.UtcDateTime;
+                if (parsedExpires <= DateTimeOffset.UtcNow)
+                {
+                    isExpired = true;
+                }
+            }
+        }
+
+        if (string.Equals(name, "zpw_sek", StringComparison.OrdinalIgnoreCase) && !IsValidZpwSek(value))
+        {
+            isExpired = true;
+        }
+
+        Uri targetUri;
+        string cookieDomain;
+        if (!string.IsNullOrWhiteSpace(domainAttr))
+        {
+            string cleanDomain = domainAttr.Trim().TrimStart('.');
+            if (string.IsNullOrEmpty(cleanDomain))
+            {
+                return;
+            }
+
+            bool sameTree = requestUri.Host.Equals(cleanDomain, StringComparison.OrdinalIgnoreCase)
+                || requestUri.Host.EndsWith("." + cleanDomain, StringComparison.OrdinalIgnoreCase);
+            bool bothZalo = IsZaloDomain(requestUri.Host) && IsZaloDomain(cleanDomain);
+            if (!sameTree && !bothZalo)
+            {
+                return;
+            }
+
+            targetUri = new Uri($"https://{cleanDomain}/");
+            cookieDomain = "." + cleanDomain;
+        }
+        else
+        {
+            targetUri = new Uri($"{requestUri.Scheme}://{requestUri.Host}/");
+            cookieDomain = requestUri.Host;
+        }
+
+        foreach (Cookie existing in _jar.GetAllCookies())
+        {
+            if (string.Equals(existing.Name, name, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(existing.Domain.TrimStart('.'), cookieDomain.TrimStart('.'), StringComparison.OrdinalIgnoreCase)
+                && string.Equals(existing.Path, path, StringComparison.Ordinal))
+            {
+                existing.Expired = true;
+            }
+        }
+
+        if (isExpired)
+        {
+            return;
+        }
+
+        try
+        {
+            Cookie cookie = new(name, value, path, cookieDomain)
+            {
+                Secure = secure,
+                HttpOnly = httpOnly,
+            };
+            if (expiresUtc.HasValue)
+            {
+                cookie.Expires = expiresUtc.Value;
+            }
+            _jar.Add(targetUri, cookie);
+        }
+        catch { /* ignore invalid cookie state */ }
+    }
+
+    private static bool IsZaloDomain(string host)
+        => host.Equals("zalo.me", StringComparison.OrdinalIgnoreCase)
+        || host.EndsWith(".zalo.me", StringComparison.OrdinalIgnoreCase)
+        || host.Equals("zaloapp.com", StringComparison.OrdinalIgnoreCase)
+        || host.EndsWith(".zaloapp.com", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// Gets the Cookie header string for the given URL.
@@ -104,18 +341,44 @@ public sealed class CookieStore
     {
         lock (_lock)
         {
-            HashSet<string> seenKeys = new(StringComparer.OrdinalIgnoreCase);
-            System.Text.StringBuilder sb = new();
+            Dictionary<string, string> ordered = new(StringComparer.OrdinalIgnoreCase);
+            List<string> keys = [];
             foreach (Cookie c in _jar.GetAllCookies())
             {
-                if (!string.IsNullOrWhiteSpace(c.Name) && !string.IsNullOrWhiteSpace(c.Value) && seenKeys.Add(c.Name))
+                if (c.Expired || string.IsNullOrWhiteSpace(c.Name) || string.IsNullOrWhiteSpace(c.Value))
                 {
-                    if (sb.Length > 0)
-                    {
-                        _ = sb.Append("; ");
-                    }
-                    _ = sb.Append(c.Name).Append('=').Append(c.Value);
+                    continue;
                 }
+
+                if (string.Equals(c.Name, "zpw_sek", StringComparison.OrdinalIgnoreCase) && !IsValidZpwSek(c.Value))
+                {
+                    continue;
+                }
+
+                if (!ordered.ContainsKey(c.Name))
+                {
+                    keys.Add(c.Name);
+                }
+                ordered[c.Name] = c.Value;
+            }
+
+            if (this.GetEffectiveZpwSekLocked() is { } sek)
+            {
+                if (!ordered.ContainsKey("zpw_sek"))
+                {
+                    keys.Add("zpw_sek");
+                }
+                ordered["zpw_sek"] = sek;
+            }
+
+            System.Text.StringBuilder sb = new();
+            foreach (string key in keys)
+            {
+                if (sb.Length > 0)
+                {
+                    _ = sb.Append("; ");
+                }
+                _ = sb.Append(key).Append('=').Append(ordered[key]);
             }
             return sb.ToString();
         }
@@ -157,6 +420,15 @@ public sealed class CookieStore
         foreach (SerializedCookie c in cookies)
         {
             string name = c.Key ?? c.Name ?? "";
+            if (c.Expires.HasValue && c.Expires.Value < DateTime.UtcNow)
+            {
+                continue;
+            }
+            if (string.Equals(name, "zpw_sek", StringComparison.OrdinalIgnoreCase) && !IsValidZpwSek(c.Value))
+            {
+                continue;
+            }
+
             string rawDomain = c.Domain ?? "chat.zalo.me";
             string hostDomain = rawDomain.StartsWith('.') ? rawDomain[1..] : rawDomain;
             string cookieDomain = rawDomain.StartsWith('.') ? rawDomain : $".{rawDomain}";
@@ -175,6 +447,10 @@ public sealed class CookieStore
                 store._jar.Add(new Uri(url), cookie);
             }
             catch { /* skip invalid cookies */ }
+        }
+        if (store.GetEffectiveZpwSek() is { } sek)
+        {
+            store.SeedZpwSek(sek);
         }
         return store;
     }

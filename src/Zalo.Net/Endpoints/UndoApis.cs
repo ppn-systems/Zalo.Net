@@ -32,30 +32,26 @@ public static class UndoApis
         ArgumentException.ThrowIfNullOrWhiteSpace(cliMsgId);
 
         bool isGroup = type == ZaloThreadType.Group;
+        string serviceKey = isGroup ? "group" : "chat";
         string endpointHost = isGroup
             ? (session.ServiceMap.TryGetValue("group", out string[]? gHosts) && gHosts.Length > 0 ? gHosts[0] : ZaloConstants.Hosts.Group)
             : (session.ServiceMap.TryGetValue("chat", out string[]? cHosts) && cHosts.Length > 0 ? cHosts[0] : ZaloConstants.Hosts.Chat);
 
-        if (!endpointHost.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-        {
-            endpointHost = $"https://{endpointHost}";
-        }
-
         string path = isGroup ? "/api/group/undomsg" : "/api/message/undo";
-        string url = $"{endpointHost.TrimEnd('/')}{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        string pathAndQuery = $"{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
 
         JsonObject payload = new()
         {
             ["msgId"] = msgId,
             ["clientId"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-            ["cliMsgIdUndo"] = cliMsgId
+            ["cliMsgIdUndo"] = cliMsgId,
+            ["imei"] = session.Material.Imei,
         };
 
         if (isGroup)
         {
             payload["grid"] = CleanGroupId(threadId);
             payload["visibility"] = 0;
-            payload["imei"] = session.Material.Imei;
         }
         else
         {
@@ -68,16 +64,20 @@ public static class UndoApis
             throw new ZaloApiException("Mã hóa tham số thu hồi tin nhắn thất bại.");
         }
 
-        Dictionary<string, string> formBody = new()
-        {
-            ["params"] = encryptedParams
-        };
-
-        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, new FormUrlEncodedContent(formBody), ct: ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            serviceKey,
+            endpointHost,
+            pathAndQuery,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
 
         if (!resp.IsSuccessStatusCode)
         {
-            throw new ZaloApiException($"Thu hồi tin nhắn thất bại với mã HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
+            throw new ZaloApiException($"Thu hồi tin nhắn thất bại với mã HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}")
+            {
+                HttpStatus = (int)resp.StatusCode
+            };
         }
 
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
@@ -86,7 +86,7 @@ public static class UndoApis
         if (errorCode != 0)
         {
             string msg = root?["error_message"]?.GetValue<string>() ?? json?["error_message"]?.GetValue<string>() ?? "Không rõ nguyên nhân";
-            throw new ZaloApiException($"Zalo Server báo lỗi thu hồi tin nhắn ({errorCode}): {msg}");
+            throw new ZaloApiException($"Zalo Server báo lỗi thu hồi tin nhắn ({errorCode}): {msg}", errorCode);
         }
 
         if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.Message.UndoSent))

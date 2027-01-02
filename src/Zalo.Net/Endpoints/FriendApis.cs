@@ -4,9 +4,11 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Zalo.Net.Auth;
@@ -16,8 +18,10 @@ using Zalo.Net.Cryptography;
 
 namespace Zalo.Net.Endpoints;
 
-internal static class FriendApis
+internal static partial class FriendApis
 {
+    [GeneratedRegex("""listSetSidUrls\s*:\s*(\[[^\]]*\])""", RegexOptions.CultureInvariant)]
+    private static partial Regex SetSidUrlsRegex();
     private const string DefaultProfileHost = ZaloConstants.Hosts.Profile;
     private const string DefaultFriendHost = ZaloConstants.Hosts.Friend;
 
@@ -28,13 +32,6 @@ internal static class FriendApis
             return hosts[0].StartsWith("http", StringComparison.OrdinalIgnoreCase) ? hosts[0] : $"https://{hosts[0]}";
         }
         return defaultHost;
-    }
-
-    private static string MakeUrl(string baseUrl, string path)
-    {
-        string baseClean = baseUrl.EndsWith('/') ? baseUrl[..^1] : baseUrl;
-        string sep = path.Contains('?', StringComparison.Ordinal) ? "&" : "?";
-        return $"{baseClean}{path}{sep}zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
     }
 
     private static JsonNode? DecryptDataNode(ZaloSession session, JsonNode? node)
@@ -88,8 +85,12 @@ internal static class FriendApis
     /// <exception cref="ZaloApiException">
     /// With <see cref="ZaloApiException.Code"/>: Zalo refused. Without it: the answer cannot be read, so the outcome is unknown.
     /// </exception>
-    private static async Task<JsonNode?> ReadAnswerAsync(
+    private static Task<JsonNode?> ReadAnswerAsync(
         HttpResponseMessage resp, ZaloSession session, string operation, CancellationToken ct)
+        => ReadAnswerAsync(resp, session, operation, ct, emptyCode: null);
+
+    private static async Task<JsonNode?> ReadAnswerAsync(
+        HttpResponseMessage resp, ZaloSession session, string operation, CancellationToken ct, int? emptyCode)
     {
         JsonNode? answer;
         try
@@ -106,7 +107,10 @@ internal static class FriendApis
         {
             throw Unreadable(operation);
         }
-        ThrowIfRefused(outer, operation);
+        if (CheckCodeOrThrow(outer, operation, emptyCode))
+        {
+            return null;
+        }
 
         JsonNode? data = outer["data"];
         if (data?.GetValueKind() == JsonValueKind.String)
@@ -118,7 +122,10 @@ internal static class FriendApis
             return data;
         }
 
-        ThrowIfRefused(inner, operation);
+        if (CheckCodeOrThrow(inner, operation, emptyCode))
+        {
+            return null;
+        }
         return inner.TryGetPropertyValue("data", out JsonNode? innerData) ? innerData : inner;
     }
 
@@ -142,15 +149,19 @@ internal static class FriendApis
         }
     }
 
-    private static void ThrowIfRefused(JsonObject answer, string operation)
+    private static bool CheckCodeOrThrow(JsonObject answer, string operation, int? emptyCode)
     {
         if (answer["error_code"] is not { } codeNode)
         {
-            return;
+            return false;
         }
         if (!int.TryParse(ReadText(codeNode), NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int code))
         {
             throw Unreadable(operation);
+        }
+        if (emptyCode.HasValue && code == emptyCode.Value)
+        {
+            return true;
         }
         if (code != 0)
         {
@@ -159,6 +170,7 @@ internal static class FriendApis
                 : null;
             throw new ZaloApiException(string.IsNullOrEmpty(message) ? $"{operation} failed ({code})" : message, code);
         }
+        return false;
     }
 
     // Valid JSON can hold half a surrogate pair, such as a text cut inside an emoji, which cannot become a string.
@@ -180,14 +192,26 @@ internal static class FriendApis
         return cause is null ? new ZaloApiException(message) : new ZaloApiException(message, cause);
     }
 
+    private static string? ReadIdOrStr(JsonNode? node)
+    {
+        if (node is not JsonValue val)
+        {
+            return null;
+        }
+        if (val.TryGetValue(out string? s))
+        {
+            return s;
+        }
+        return val.GetValueKind() == JsonValueKind.Number ? val.ToString() : null;
+    }
+
     public static async Task<IReadOnlyList<ZaloFriendInfo>> GetAllFriendsAsync(
         ZaloHttpClient http, ZaloSession session, int count, int page, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(session);
 
-        string host = GetHost(session, "profile", DefaultProfileHost);
-        string baseUrl = MakeUrl(host, "/api/social/friend/getfriends");
+        string host = GetHost(session, "friend", DefaultFriendHost);
 
         JsonObject payload = new()
         {
@@ -205,8 +229,8 @@ internal static class FriendApis
             throw new ZaloApiException("Failed to encrypt getfriends payload");
         }
 
-        string requestUrl = $"{baseUrl}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        string pathAndQuery = $"/api/social/friend/getfriends?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={Uri.EscapeDataString(encryptedParams)}";
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("friend", host, pathAndQuery, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false)
                       ?? throw new ZaloApiException("Invalid JSON response from getfriends");
 
@@ -230,19 +254,19 @@ internal static class FriendApis
             {
                 continue;
             }
-            string userId = item["userId"]?.GetValue<string>()
-                         ?? item["uid"]?.GetValue<string>()
-                         ?? item["fId"]?.GetValue<string>()
+            string userId = ReadIdOrStr(item["userId"])
+                         ?? ReadIdOrStr(item["uid"])
+                         ?? ReadIdOrStr(item["fId"])
                          ?? "";
-            string? rawDisplay = item["displayName"]?.GetValue<string>();
-            string? rawZaloName = item["zaloName"]?.GetValue<string>();
+            string? rawDisplay = ReadIdOrStr(item["displayName"]);
+            string? rawZaloName = ReadIdOrStr(item["zaloName"]);
             string displayName = rawDisplay
                                ?? rawZaloName
-                               ?? item["dName"]?.GetValue<string>()
+                               ?? ReadIdOrStr(item["dName"])
                                ?? "";
-            string? avatar = item["avatar"]?.GetValue<string>();
-            string? phone = item["phoneNumber"]?.GetValue<string>();
-            string? alias = item["alias"]?.GetValue<string>();
+            string? avatar = ReadIdOrStr(item["avatar"]);
+            string? phone = ReadIdOrStr(item["phoneNumber"]);
+            string? alias = ReadIdOrStr(item["alias"]);
             if (string.IsNullOrEmpty(alias) &&
                 !string.IsNullOrEmpty(rawZaloName) &&
                 !string.Equals(displayName, rawZaloName, StringComparison.Ordinal))
@@ -266,14 +290,17 @@ internal static class FriendApis
         ArgumentNullException.ThrowIfNull(session);
         ArgumentException.ThrowIfNullOrWhiteSpace(phoneNumber);
 
-        string phone = phoneNumber.Trim();
+        string phone = string.Concat(phoneNumber.Where(char.IsAsciiDigit));
+        if (string.IsNullOrEmpty(phone))
+        {
+            phone = phoneNumber.Trim();
+        }
         if (phone.StartsWith('0') && session.Material.Language.Equals("vi", StringComparison.OrdinalIgnoreCase))
         {
             phone = $"84{phone[1..]}";
         }
 
         string host = GetHost(session, "friend", DefaultFriendHost);
-        string baseUrl = MakeUrl(host, "/api/friend/profile/get");
 
         JsonObject payload = new()
         {
@@ -290,8 +317,8 @@ internal static class FriendApis
             throw new ZaloApiException("Failed to encrypt findUser payload");
         }
 
-        string requestUrl = $"{baseUrl}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        string pathAndQuery = $"/api/friend/profile/get?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={Uri.EscapeDataString(encryptedParams)}";
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("friend", host, pathAndQuery, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false)
                       ?? throw new ZaloApiException("Invalid JSON response from findUser");
 
@@ -303,21 +330,23 @@ internal static class FriendApis
         }
 
         JsonNode? data = DecryptDataNode(session, node);
-        string uid = data?["uid"]?.GetValue<string>()
-                  ?? data?["userId"]?.GetValue<string>()
-                  ?? data?["fId"]?.GetValue<string>()
+        string uid = ReadIdOrStr(data?["uid"])
+                  ?? ReadIdOrStr(data?["userId"])
+                  ?? ReadIdOrStr(data?["id"])
+                  ?? ReadIdOrStr(data?["globalId"])
+                  ?? ReadIdOrStr(data?["fId"])
                   ?? "";
-        string displayName = data?["zalo_name"]?.GetValue<string>()
-                           ?? data?["display_name"]?.GetValue<string>()
-                           ?? data?["displayName"]?.GetValue<string>()
-                           ?? data?["zaloName"]?.GetValue<string>()
-                           ?? data?["dpName"]?.GetValue<string>()
-                           ?? data?["dName"]?.GetValue<string>()
-                           ?? data?["name"]?.GetValue<string>()
-                           ?? data?["username"]?.GetValue<string>()
-                           ?? data?["user_name"]?.GetValue<string>()
+        string displayName = ReadIdOrStr(data?["zalo_name"])
+                           ?? ReadIdOrStr(data?["display_name"])
+                           ?? ReadIdOrStr(data?["displayName"])
+                           ?? ReadIdOrStr(data?["zaloName"])
+                           ?? ReadIdOrStr(data?["dpName"])
+                           ?? ReadIdOrStr(data?["dName"])
+                           ?? ReadIdOrStr(data?["name"])
+                           ?? ReadIdOrStr(data?["username"])
+                           ?? ReadIdOrStr(data?["user_name"])
                            ?? "";
-        string? avatar = data?["avatar"]?.GetValue<string>();
+        string? avatar = ReadIdOrStr(data?["avatar"]);
 
         return new ZaloUserProfile(uid, displayName, avatar);
     }
@@ -330,12 +359,13 @@ internal static class FriendApis
         ArgumentException.ThrowIfNullOrWhiteSpace(userId);
 
         string host = GetHost(session, "friend", DefaultFriendHost);
-        string url = MakeUrl(host, "/api/friend/sendreq");
+        string path = $"/api/friend/sendreq?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
 
         JsonObject payload = new()
         {
             ["toid"] = userId,
             ["msg"] = message ?? "Xin chào, mình kết bạn nhé!",
+            ["reqsrc"] = 30,
             ["imei"] = session.Material.Imei,
             ["language"] = session.Material.Language
         };
@@ -346,8 +376,13 @@ internal static class FriendApis
             throw new ZaloApiException("Failed to encrypt sendFriendRequest payload");
         }
 
-        using FormUrlEncodedContent body = new([new KeyValuePair<string, string>("params", encryptedParams)]);
-        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: body, ct: ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            "friend",
+            host,
+            path,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
         _ = await ReadAnswerAsync(resp, session, "sendFriendRequest", ct).ConfigureAwait(false);
     }
 
@@ -359,7 +394,7 @@ internal static class FriendApis
         ArgumentException.ThrowIfNullOrWhiteSpace(userId);
 
         string host = GetHost(session, "friend", DefaultFriendHost);
-        string url = MakeUrl(host, "/api/friend/accept");
+        string path = $"/api/friend/accept?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
 
         JsonObject payload = new()
         {
@@ -374,8 +409,13 @@ internal static class FriendApis
             throw new ZaloApiException("Failed to encrypt acceptFriendRequest payload");
         }
 
-        using FormUrlEncodedContent body = new([new KeyValuePair<string, string>("params", encryptedParams)]);
-        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: body, ct: ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            "friend",
+            host,
+            path,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
         _ = await ReadAnswerAsync(resp, session, "acceptFriendRequest", ct).ConfigureAwait(false);
     }
 
@@ -387,7 +427,7 @@ internal static class FriendApis
         ArgumentException.ThrowIfNullOrWhiteSpace(userId);
 
         string host = GetHost(session, "friend", DefaultFriendHost);
-        string url = MakeUrl(host, "/api/friend/block");
+        string path = $"/api/friend/block?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
 
         JsonObject payload = new()
         {
@@ -402,8 +442,13 @@ internal static class FriendApis
             throw new ZaloApiException("Failed to encrypt blockUser payload");
         }
 
-        using FormUrlEncodedContent body = new([new KeyValuePair<string, string>("params", encryptedParams)]);
-        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: body, ct: ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            "friend",
+            host,
+            path,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
         JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false)
                       ?? throw new ZaloApiException("Invalid JSON response from blockUser");
 
@@ -423,7 +468,7 @@ internal static class FriendApis
         ArgumentException.ThrowIfNullOrWhiteSpace(userId);
 
         string host = GetHost(session, "friend", DefaultFriendHost);
-        string url = MakeUrl(host, "/api/friend/unblock");
+        string path = $"/api/friend/unblock?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
 
         JsonObject payload = new()
         {
@@ -438,8 +483,13 @@ internal static class FriendApis
             throw new ZaloApiException("Failed to encrypt unblockUser payload");
         }
 
-        using FormUrlEncodedContent body = new([new KeyValuePair<string, string>("params", encryptedParams)]);
-        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: body, ct: ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            "friend",
+            host,
+            path,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
         JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false)
                       ?? throw new ZaloApiException("Invalid JSON response from unblockUser");
 
@@ -809,22 +859,8 @@ internal static class FriendApis
         string path = $"/api/friend/requested/list?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("friend", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
-        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        int topError = node?["error_code"]?.GetValue<int>() ?? 0;
-        if (topError == 112)
-        {
-            return [];
-        }
-
-        JsonNode? data = DecryptDataNode(session, node);
-        int innerErr = data?["error_code"]?.GetValue<int>() ?? 0;
-        if (innerErr == 112)
-        {
-            return [];
-        }
-
-        JsonNode? target = data?["data"] ?? data;
-        if (target is not JsonObject obj)
+        JsonNode? answer = await ReadAnswerAsync(resp, session, "getSentFriendRequests", ct, emptyCode: 112).ConfigureAwait(false);
+        if ((answer?["data"] ?? answer) is not JsonObject obj)
         {
             return [];
         }
@@ -998,5 +1034,880 @@ internal static class FriendApis
         {
             throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"BlockViewFeed failed ({errorCode})", errorCode);
         }
+    }
+
+    internal static async Task<Dictionary<string, (string DisplayName, string ZaloName, string? AvatarUrl)>> GetGroupMemberProfilesMapAsync(
+        ZaloHttpClient http, ZaloSession session, IReadOnlyList<string> userIds, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        Dictionary<string, (string DisplayName, string ZaloName, string? AvatarUrl)> result = new(StringComparer.Ordinal);
+        if (userIds is null || userIds.Count == 0)
+        {
+            return result;
+        }
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        string path = $"/api/social/group/members?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+
+        for (int offset = 0; offset < userIds.Count; offset += 50)
+        {
+            int take = Math.Min(50, userIds.Count - offset);
+            JsonArray versionedIds = [];
+            for (int i = 0; i < take; i++)
+            {
+                string rawUid = userIds[offset + i];
+                if (string.IsNullOrWhiteSpace(rawUid))
+                {
+                    continue;
+                }
+                string clean = rawUid.Trim();
+                versionedIds.Add((JsonNode?)(clean.Contains('_', StringComparison.Ordinal) ? clean : $"{clean}_0"));
+            }
+
+            if (versionedIds.Count == 0)
+            {
+                continue;
+            }
+
+            JsonObject payload = new() { ["friend_pversion_map"] = versionedIds };
+            string encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+
+            using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+                "profile",
+                primaryHost,
+                path,
+                HttpMethod.Post,
+                () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+                ct: ct).ConfigureAwait(false);
+
+            JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+            JsonNode? data = DecryptDataNode(session, node);
+            if ((data?["profiles"] ?? data?["data"]?["profiles"] ?? data) is not JsonObject profilesObj)
+            {
+                continue;
+            }
+
+            foreach (KeyValuePair<string, JsonNode?> kvp in profilesObj)
+            {
+                if (kvp.Value is not JsonObject p)
+                {
+                    continue;
+                }
+
+                string uid = ReadIdOrStr(p["id"]) ?? ReadIdOrStr(p["uid"]) ?? kvp.Key;
+                string zaloName = ReadIdOrStr(p["zaloName"]) ?? string.Empty;
+                string displayName = ReadIdOrStr(p["displayName"])
+                                  ?? (string.IsNullOrWhiteSpace(zaloName) ? null : zaloName)
+                                  ?? ReadIdOrStr(p["name"])
+                                  ?? ReadIdOrStr(p["display_name"])
+                                  ?? uid;
+                string? avatar = ReadIdOrStr(p["avatar"]) ?? ReadIdOrStr(p["avt"]);
+                if (!string.IsNullOrEmpty(uid))
+                {
+                    result[uid] = (displayName, zaloName, avatar);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    public static async Task<IReadOnlyList<ZaloUserProfile>> GetFriendProfilesV2Async(
+        ZaloHttpClient http, ZaloSession session, IReadOnlyList<string> userIds, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        if (userIds is null || userIds.Count == 0)
+        {
+            return [];
+        }
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        string path = $"/api/social/friend/getprofiles/v2?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        Dictionary<string, ZaloUserProfile> collected = new(StringComparer.Ordinal);
+
+        for (int offset = 0; offset < userIds.Count; offset += 50)
+        {
+            int take = Math.Min(50, userIds.Count - offset);
+            JsonArray versionedIds = [];
+            for (int i = 0; i < take; i++)
+            {
+                string rawUid = userIds[offset + i];
+                if (string.IsNullOrWhiteSpace(rawUid))
+                {
+                    continue;
+                }
+                string clean = rawUid.Trim();
+                versionedIds.Add((JsonNode?)(clean.Contains('_', StringComparison.Ordinal) ? clean : $"{clean}_0"));
+            }
+
+            if (versionedIds.Count == 0)
+            {
+                continue;
+            }
+
+            JsonObject payload = new()
+            {
+                ["phonebook_version"] = 0,
+                ["friend_pversion_map"] = versionedIds,
+                ["avatar_size"] = 240,
+                ["show_online_status"] = 1,
+                ["language"] = session.Material.Language,
+                ["imei"] = session.Material.Imei,
+            };
+
+            string encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+            using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+                "profile",
+                primaryHost,
+                path,
+                HttpMethod.Post,
+                () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+                ct: ct).ConfigureAwait(false);
+
+            JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+            JsonNode? data = DecryptDataNode(session, node);
+            JsonNode? target = data?["data"] ?? data;
+
+            foreach (string mapKey in new[] { "changed_profiles", "profiles" })
+            {
+                if (target?[mapKey] is not JsonObject mapObj)
+                {
+                    continue;
+                }
+
+                foreach (KeyValuePair<string, JsonNode?> kvp in mapObj)
+                {
+                    if (kvp.Value is not JsonObject p)
+                    {
+                        continue;
+                    }
+
+                    string uid = ReadIdOrStr(p["uid"]) ?? ReadIdOrStr(p["userId"]) ?? ReadIdOrStr(p["id"]) ?? kvp.Key.Split('_')[0];
+                    string name = ReadIdOrStr(p["displayName"])
+                               ?? ReadIdOrStr(p["zaloName"])
+                               ?? ReadIdOrStr(p["dpName"])
+                               ?? ReadIdOrStr(p["name"])
+                               ?? uid;
+                    string? avatar = ReadIdOrStr(p["avatar"]) ?? ReadIdOrStr(p["avatarUrl"]);
+                    if (!string.IsNullOrEmpty(uid))
+                    {
+                        collected[uid] = new ZaloUserProfile(uid, name, avatar);
+                    }
+                }
+            }
+        }
+
+        return [.. collected.Values];
+    }
+
+    public static async Task<IReadOnlyList<string>> GetAvatarListAsync(
+        ZaloHttpClient http, ZaloSession session, int page, int count, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        JsonObject payload = new()
+        {
+            ["page"] = page > 0 ? page : 1,
+            ["count"] = count > 0 ? count : 50,
+            ["avatar_size"] = 120,
+            ["imei"] = session.Material.Imei,
+        };
+
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/social/avatar-list?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}&os=8";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("profile", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? data = DecryptDataNode(session, node);
+        JsonNode? target = data?["data"] ?? data;
+
+        if ((target?["avatars"] ?? target?["items"] ?? target?["list"] ?? target) is not JsonArray arr)
+        {
+            return [];
+        }
+
+        List<string> urls = new(arr.Count);
+        foreach (JsonNode? item in arr)
+        {
+            string? url = item is JsonValue
+                ? ReadIdOrStr(item)
+                : ReadIdOrStr(item?["avatar"] ?? item?["url"] ?? item?["avt"] ?? item?["fullAvt"]);
+            if (!string.IsNullOrWhiteSpace(url) && !urls.Contains(url))
+            {
+                urls.Add(url);
+            }
+        }
+
+        return urls;
+    }
+
+    public static async Task<IReadOnlyDictionary<string, string>> EncryptGlobalIdsAsync(
+        ZaloHttpClient http, ZaloSession session, IReadOnlyList<string> localUids, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        Dictionary<string, string> combined = new(StringComparer.Ordinal);
+        if (localUids is null || localUids.Count == 0)
+        {
+            return combined;
+        }
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        for (int offset = 0; offset < localUids.Count; offset += 100)
+        {
+            int take = Math.Min(100, localUids.Count - offset);
+            JsonArray chunk = [];
+            for (int i = 0; i < take; i++)
+            {
+                string id = localUids[offset + i];
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    chunk.Add((JsonNode?)id.Trim());
+                }
+            }
+
+            if (chunk.Count == 0)
+            {
+                continue;
+            }
+
+            JsonObject payload = new() { ["noiseUids"] = chunk };
+            string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+            string path = $"/api/gid/encrypt?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+            using HttpResponseMessage resp = await http.RequestWithFailoverAsync("profile", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+            if (await ReadAnswerAsync(resp, session, "encryptGlobalIds", ct).ConfigureAwait(false) is JsonObject mapObj)
+            {
+                foreach (KeyValuePair<string, JsonNode?> kvp in mapObj)
+                {
+                    string? global = ReadIdOrStr(kvp.Value)?.Trim();
+                    if (!string.IsNullOrWhiteSpace(kvp.Key) && !string.IsNullOrEmpty(global) && global != "0")
+                    {
+                        combined[kvp.Key.Trim()] = global;
+                    }
+                }
+            }
+        }
+
+        return combined;
+    }
+
+    public static async Task<IReadOnlyDictionary<string, string>> DecryptGlobalIdsAsync(
+        ZaloHttpClient http, ZaloSession session, IReadOnlyList<string> globalUids, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        Dictionary<string, string> combined = new(StringComparer.Ordinal);
+        if (globalUids is null || globalUids.Count == 0)
+        {
+            return combined;
+        }
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        for (int offset = 0; offset < globalUids.Count; offset += 100)
+        {
+            int take = Math.Min(100, globalUids.Count - offset);
+            JsonArray chunk = [];
+            for (int i = 0; i < take; i++)
+            {
+                string id = globalUids[offset + i];
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    chunk.Add((JsonNode?)id.Trim());
+                }
+            }
+
+            if (chunk.Count == 0)
+            {
+                continue;
+            }
+
+            JsonObject payload = new() { ["globalUids"] = chunk.ToJsonString() };
+            string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+            string path = $"/api/gid/decrypt?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+            using HttpResponseMessage resp = await http.RequestWithFailoverAsync("profile", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+            if (await ReadAnswerAsync(resp, session, "decryptGlobalIds", ct).ConfigureAwait(false) is JsonObject mapObj)
+            {
+                foreach (KeyValuePair<string, JsonNode?> kvp in mapObj)
+                {
+                    string? local = ReadIdOrStr(kvp.Value)?.Trim();
+                    if (!string.IsNullOrWhiteSpace(kvp.Key) && !string.IsNullOrEmpty(local) && local != "0")
+                    {
+                        combined[kvp.Key.Trim()] = local;
+                    }
+                }
+            }
+        }
+
+        return combined;
+    }
+
+    public static async Task<ZaloNoiseIdMap> ResolveZNoiseIdsAsync(
+        ZaloHttpClient http,
+        ZaloSession session,
+        IReadOnlyList<string>? friendIds,
+        IReadOnlyList<string>? groupIds,
+        CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        Dictionary<string, string> localToGlobal = new(StringComparer.Ordinal);
+        Dictionary<string, string> globalToLocal = new(StringComparer.Ordinal);
+
+        int fCount = friendIds?.Count ?? 0;
+        int gCount = groupIds?.Count ?? 0;
+        if (fCount == 0 && gCount == 0)
+        {
+            return new ZaloNoiseIdMap(localToGlobal, globalToLocal);
+        }
+
+        string primaryHost = session.GetServiceUrl("zwid") ?? ZaloConstants.Hosts.Zwid;
+        int totalChunks = Math.Max((fCount + 99) / 100, (gCount + 99) / 100);
+
+        for (int c = 0; c < totalChunks; c++)
+        {
+            JsonArray fArr = [];
+            List<string> fSlice = [];
+            if (friendIds is not null)
+            {
+                for (int i = c * 100; i < Math.Min(fCount, (c + 1) * 100); i++)
+                {
+                    string f = friendIds[i].Trim();
+                    if (!string.IsNullOrEmpty(f))
+                    {
+                        fArr.Add((JsonNode?)f);
+                        fSlice.Add(f);
+                    }
+                }
+            }
+
+            JsonArray gArr = [];
+            List<string> gSlice = [];
+            if (groupIds is not null)
+            {
+                for (int i = c * 100; i < Math.Min(gCount, (c + 1) * 100); i++)
+                {
+                    string g = groupIds[i].Trim();
+                    if (!string.IsNullOrEmpty(g))
+                    {
+                        gArr.Add((JsonNode?)g);
+                        gSlice.Add(g);
+                    }
+                }
+            }
+
+            JsonObject payload = new()
+            {
+                ["fids"] = fArr,
+                ["gids"] = gArr,
+            };
+
+            string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+            string path = $"/api/znoise?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+            using HttpResponseMessage resp = await http.RequestWithFailoverAsync("zwid", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+            if (await ReadAnswerAsync(resp, session, "resolveZNoiseIds", ct).ConfigureAwait(false) is JsonObject dataObj)
+            {
+                ParseZNoiseBucket(dataObj["fids"], fSlice, localToGlobal, globalToLocal);
+                ParseZNoiseBucket(dataObj["gids"], gSlice, localToGlobal, globalToLocal);
+            }
+        }
+
+        return new ZaloNoiseIdMap(localToGlobal, globalToLocal);
+    }
+
+    private static void ParseZNoiseBucket(
+        JsonNode? bucket,
+        List<string> inputs,
+        Dictionary<string, string> localToGlobal,
+        Dictionary<string, string> globalToLocal)
+    {
+        if (bucket is JsonObject obj)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+            {
+                string? global = ReadIdOrStr(kvp.Value)?.Trim();
+                if (!string.IsNullOrWhiteSpace(kvp.Key) && !string.IsNullOrEmpty(global) && global != "0")
+                {
+                    string local = kvp.Key.Trim();
+                    localToGlobal[local] = global;
+                    globalToLocal[global] = local;
+                }
+            }
+        }
+        else if (bucket is JsonArray arr)
+        {
+            int n = Math.Min(inputs.Count, arr.Count);
+            for (int i = 0; i < n; i++)
+            {
+                string? mapped = ReadIdOrStr(arr[i])?.Trim();
+                if (string.IsNullOrEmpty(mapped) || mapped == "0")
+                {
+                    continue;
+                }
+                string input = inputs[i];
+                localToGlobal[input] = mapped;
+                globalToLocal[mapped] = input;
+            }
+        }
+    }
+
+    public static async Task<ZaloAccountInfo> FetchAccountInfoAsync(
+        ZaloHttpClient http, ZaloSession session, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        string path = $"/api/social/profile/me-v2?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("profile", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? answer = await ReadAnswerAsync(resp, session, "fetchAccountInfo", ct).ConfigureAwait(false);
+        JsonNode? profile = answer?["profile"] ?? answer?["data"]?["profile"] ?? answer;
+        if (profile is not JsonObject obj)
+        {
+            throw Unreadable("fetchAccountInfo");
+        }
+
+        string uid = ReadIdOrStr(obj["userId"]) ?? ReadIdOrStr(obj["uid"]) ?? session.Uid;
+        string displayName = ReadIdOrStr(obj["displayName"]) ?? ReadIdOrStr(obj["zaloName"]) ?? "";
+        string zaloName = ReadIdOrStr(obj["zaloName"]) ?? displayName;
+        string? avatar = ReadIdOrStr(obj["avatar"]);
+        string phone = ReadIdOrStr(obj["phoneNumber"]) ?? "";
+        int gender = int.TryParse(ReadIdOrStr(obj["gender"]), NumberStyles.Integer, CultureInfo.InvariantCulture, out int g) ? g : 0;
+        long dob = long.TryParse(ReadIdOrStr(obj["dob"]), NumberStyles.Integer, CultureInfo.InvariantCulture, out long d) ? d : 0;
+        string status = ReadIdOrStr(obj["status"]) ?? "";
+        string globalId = ReadIdOrStr(obj["globalId"]) ?? "";
+        bool isBiz = obj["bizPkg"]?["label"] is not null || (int.TryParse(ReadIdOrStr(obj["bizPkg"]?["pkgId"]), NumberStyles.Integer, CultureInfo.InvariantCulture, out int pkg) && pkg > 0);
+
+        return new ZaloAccountInfo(uid, displayName, zaloName, avatar, phone, gender, dob, status, globalId, isBiz);
+    }
+
+    public static async Task<ZaloUserProfile> FindUserByUsernameAsync(
+        ZaloHttpClient http, ZaloSession session, string username, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(username);
+
+        string clean = username.Trim().TrimStart('@');
+        string primaryHost = GetHost(session, "friend", DefaultFriendHost);
+        JsonObject payload = new()
+        {
+            ["user_name"] = clean,
+            ["avatar_size"] = 240,
+        };
+
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/friend/search/by-user-name?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("friend", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? answer = await ReadAnswerAsync(resp, session, "findUserByUsername", ct).ConfigureAwait(false);
+        JsonNode? d = answer?["data"] ?? answer;
+        string uid = ReadIdOrStr(d?["userId"]) ?? ReadIdOrStr(d?["uid"]) ?? ReadIdOrStr(d?["id"]) ?? "";
+        string name = ReadIdOrStr(d?["displayName"]) ?? ReadIdOrStr(d?["zaloName"]) ?? clean;
+        string? avatar = ReadIdOrStr(d?["avatar"]);
+        return new ZaloUserProfile(uid, name, avatar);
+    }
+
+    public static async Task<IReadOnlyDictionary<string, string>> GetUserQrUrlsAsync(
+        ZaloHttpClient http, ZaloSession session, IReadOnlyList<string> userIds, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        Dictionary<string, string> result = new(StringComparer.Ordinal);
+        if (userIds is null || userIds.Count == 0)
+        {
+            return result;
+        }
+
+        JsonArray fids = new();
+        foreach (string id in userIds)
+        {
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                fids.Add((JsonNode?)id.Trim());
+            }
+        }
+        if (fids.Count == 0)
+        {
+            return result;
+        }
+
+        string primaryHost = GetHost(session, "friend", DefaultFriendHost);
+        JsonObject payload = new() { ["fids"] = fids };
+        string encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+        string path = $"/api/friend/mget-qr?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            "friend",
+            primaryHost,
+            path,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
+
+        JsonNode? answer = await ReadAnswerAsync(resp, session, "getUserQrUrls", ct).ConfigureAwait(false);
+        if ((answer?["data"] ?? answer) is JsonObject obj)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+            {
+                if (ReadIdOrStr(kvp.Value) is { Length: > 0 } url)
+                {
+                    result[kvp.Key] = url;
+                }
+            }
+        }
+
+        return result;
+    }
+
+    public static async Task<IReadOnlyDictionary<string, IReadOnlyList<string>>> GetRelatedFriendGroupsAsync(
+        ZaloHttpClient http, ZaloSession session, IReadOnlyList<string> friendIds, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        Dictionary<string, IReadOnlyList<string>> result = new(StringComparer.Ordinal);
+        if (friendIds is null || friendIds.Count == 0)
+        {
+            return result;
+        }
+
+        JsonArray ids = new();
+        foreach (string id in friendIds)
+        {
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                ids.Add((JsonNode?)id.Trim());
+            }
+        }
+        if (ids.Count == 0)
+        {
+            return result;
+        }
+
+        string primaryHost = GetHost(session, "friend", DefaultFriendHost);
+        JsonObject payload = new()
+        {
+            ["friend_ids"] = ids.ToJsonString(),
+            ["imei"] = session.Material.Imei,
+        };
+        string encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+        string path = $"/api/friend/group/related?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            "friend",
+            primaryHost,
+            path,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
+
+        JsonNode? answer = await ReadAnswerAsync(resp, session, "getRelatedFriendGroups", ct).ConfigureAwait(false);
+        if ((answer?["groupRelateds"] ?? answer?["data"]?["groupRelateds"]) is JsonObject mapObj)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kvp in mapObj)
+            {
+                List<string> groups = [];
+                if (kvp.Value is JsonArray arr)
+                {
+                    foreach (JsonNode? g in arr)
+                    {
+                        if (ReadIdOrStr(g) is { Length: > 0 } gid)
+                        {
+                            groups.Add(gid);
+                        }
+                    }
+                }
+                result[kvp.Key] = groups;
+            }
+        }
+
+        return result;
+    }
+
+    public static async Task<IReadOnlyList<ZaloFriendOnlineEntry>> GetFriendOnlinesAsync(
+        ZaloHttpClient http, ZaloSession session, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        JsonObject payload = new() { ["imei"] = session.Material.Imei };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/social/friend/onlines?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("profile", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? answer = await ReadAnswerAsync(resp, session, "getFriendOnlines", ct).ConfigureAwait(false);
+
+        List<ZaloFriendOnlineEntry> entries = [];
+        if ((answer?["onlines"] ?? answer?["data"]?["onlines"]) is JsonArray arr)
+        {
+            foreach (JsonNode? item in arr)
+            {
+                if (item is not JsonObject obj)
+                {
+                    continue;
+                }
+                string uid = ReadIdOrStr(obj["userId"]) ?? "";
+                if (string.IsNullOrEmpty(uid))
+                {
+                    continue;
+                }
+                string status = ReadIdOrStr(obj["status"]) ?? "";
+                if (status.StartsWith('{'))
+                {
+                    try
+                    {
+                        JsonNode? parsed = JsonNode.Parse(status);
+                        if (ReadIdOrStr(parsed?["status"]) is { } innerStatus)
+                        {
+                            status = innerStatus;
+                        }
+                    }
+                    catch { /* keep raw status */ }
+                }
+                entries.Add(new ZaloFriendOnlineEntry(uid, status));
+            }
+        }
+
+        return entries;
+    }
+
+    public static async Task<IReadOnlyList<ZaloUserProfile>> GetCloseFriendsAsync(
+        ZaloHttpClient http, ZaloSession session, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, "{}"));
+        string path = $"/api/social/friend/getclosedfriends?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("profile", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? answer = await ReadAnswerAsync(resp, session, "getCloseFriends", ct).ConfigureAwait(false);
+
+        List<ZaloUserProfile> results = [];
+        JsonNode? arrNode = (answer as JsonArray) ?? (answer?["data"] as JsonArray);
+        if (arrNode is JsonArray arr)
+        {
+            foreach (JsonNode? item in arr)
+            {
+                if (item is not JsonObject obj)
+                {
+                    continue;
+                }
+                string uid = ReadIdOrStr(obj["userId"]) ?? ReadIdOrStr(obj["uid"]) ?? "";
+                if (string.IsNullOrEmpty(uid))
+                {
+                    continue;
+                }
+                string name = ReadIdOrStr(obj["displayName"]) ?? ReadIdOrStr(obj["zaloName"]) ?? uid;
+                string? avatar = ReadIdOrStr(obj["avatar"]);
+                results.Add(new ZaloUserProfile(uid, name, avatar));
+            }
+        }
+
+        return results;
+    }
+
+    public static async Task DeleteAvatarAsync(
+        ZaloHttpClient http, ZaloSession session, IReadOnlyList<string> photoIds, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentNullException.ThrowIfNull(photoIds);
+
+        JsonArray delArr = new();
+        foreach (string id in photoIds)
+        {
+            if (!string.IsNullOrWhiteSpace(id))
+            {
+                delArr.Add((JsonNode?)new JsonObject { ["photoId"] = id.Trim() });
+            }
+        }
+        if (delArr.Count == 0)
+        {
+            return;
+        }
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        JsonObject payload = new()
+        {
+            ["delPhotos"] = delArr.ToJsonString(),
+            ["imei"] = session.Material.Imei,
+        };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/social/del-avatars?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("profile", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        _ = await ReadAnswerAsync(resp, session, "deleteAvatar", ct).ConfigureAwait(false);
+    }
+
+    public static async Task ReuseAvatarAsync(
+        ZaloHttpClient http, ZaloSession session, string photoId, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(photoId);
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        JsonObject payload = new()
+        {
+            ["photoId"] = photoId.Trim(),
+            ["isPostSocial"] = 0,
+            ["imei"] = session.Material.Imei,
+        };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/social/reuse-avatar?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("profile", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        _ = await ReadAnswerAsync(resp, session, "reuseAvatar", ct).ConfigureAwait(false);
+    }
+
+    public static async Task UpdateProfileBioAsync(
+        ZaloHttpClient http, ZaloSession session, string bioText, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = GetHost(session, "profile", DefaultProfileHost);
+        JsonObject payload = new() { ["status"] = bioText ?? "" };
+        string enc = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+        string path = $"/api/social/profile/status?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={Uri.EscapeDataString(enc)}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            "profile",
+            primaryHost,
+            path,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", enc)]),
+            ct: ct).ConfigureAwait(false);
+
+        _ = await ReadAnswerAsync(resp, session, "updateProfileBio", ct).ConfigureAwait(false);
+    }
+
+    public static async Task<ZaloLinkedDevicesSnapshot> GetListDeviceAsync(
+        ZaloHttpClient http, ZaloSession session, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = GetHost(session, "aext", ZaloConstants.Hosts.Aext);
+        JsonObject payload = new() { ["imei"] = session.Material.Imei };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/devices/linked?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("aext", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? answer = await ReadAnswerAsync(resp, session, "getListDevice", ct).ConfigureAwait(false);
+        JsonNode? devices = answer?["devices"] ?? answer?["data"]?["devices"] ?? answer;
+        string masterId = ReadIdOrStr(devices?["masterId"]) ?? "";
+        long lastTs = long.TryParse(ReadIdOrStr(devices?["lastUpdateTs"]), NumberStyles.Integer, CultureInfo.InvariantCulture, out long ts) ? ts : 0;
+        int companions = devices?["companions"] is JsonArray compArr ? compArr.Count : 0;
+        return new ZaloLinkedDevicesSnapshot(masterId, lastTs, companions, devices?.ToJsonString() ?? "");
+    }
+
+    public static async Task<long> KeepAliveAsync(
+        ZaloHttpClient http, ZaloSession session, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = GetHost(session, "chat", ZaloConstants.Hosts.Chat);
+        JsonObject payload = new() { ["imei"] = session.Material.Imei };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/keepalive?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("chat", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        int err = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
+        if (err != 0)
+        {
+            throw new ZaloApiException(ReadIdOrStr(root?["error_message"] ?? json?["error_message"]) ?? $"KeepAlive failed ({err})", err);
+        }
+
+        JsonNode? data = root?["data"] ?? root ?? json?["data"] ?? json;
+        string? rawVer = ReadIdOrStr(data?["config_vesion"] ?? data?["config_version"]);
+        return long.TryParse(rawVer, NumberStyles.Integer, CultureInfo.InvariantCulture, out long ver) ? ver : 0;
+    }
+
+    public static async Task<bool> LogoutAsync(
+        ZaloHttpClient http, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+
+        using FormUrlEncodedContent tokenForm = new([new KeyValuePair<string, string>("continue", "https://chat.zalo.me/")]);
+        using HttpResponseMessage tokenResp = await http.RequestAsync(
+            "https://id.zalo.me/jr/logout-token",
+            HttpMethod.Post,
+            body: tokenForm,
+            origin: "https://id.zalo.me",
+            ct: ct).ConfigureAwait(false);
+
+        JsonNode? tokenJson = await ZaloHttpClient.ReadJsonAsync(tokenResp, ct).ConfigureAwait(false);
+        int tokenErr = tokenJson?["error_code"]?.GetValue<int>() ?? -1;
+        string? token = ReadIdOrStr(tokenJson?["data"]?["token"]);
+        if (tokenErr != 0 || string.IsNullOrEmpty(token))
+        {
+            throw new ZaloApiException(ReadIdOrStr(tokenJson?["error_message"]) ?? "Failed to get logout token", tokenErr);
+        }
+
+        using FormUrlEncodedContent logoutForm = new([new KeyValuePair<string, string>("token", token)]);
+        using HttpResponseMessage logoutResp = await http.RequestAsync(
+            "https://id.zalo.me/account/logout",
+            HttpMethod.Post,
+            body: logoutForm,
+            origin: "https://id.zalo.me",
+            ct: ct).ConfigureAwait(false);
+
+        if (!logoutResp.IsSuccessStatusCode)
+        {
+            throw new ZaloApiException($"Logout failed: HTTP {(int)logoutResp.StatusCode}") { HttpStatus = (int)logoutResp.StatusCode };
+        }
+
+        string html = await logoutResp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+        Match m = SetSidUrlsRegex().Match(html);
+        if (m.Success)
+        {
+            try
+            {
+                if (JsonNode.Parse(m.Groups[1].Value) is JsonArray urls)
+                {
+                    Dictionary<string, string> refHdr = new() { ["Referer"] = "https://id.zalo.me/" };
+                    foreach (JsonNode? u in urls)
+                    {
+                        if (ReadIdOrStr(u) is { Length: > 0 } sidUrl)
+                        {
+                            try
+                            {
+                                using HttpResponseMessage sidResp = await http.RequestAsync(
+                                    sidUrl, HttpMethod.Get, extraHeaders: refHdr, origin: "https://id.zalo.me", ct: ct).ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch { /* best-effort cookie clear per domain */ }
+                        }
+                    }
+                }
+            }
+            catch (JsonException) { /* ignore malformed listSetSidUrls */ }
+        }
+
+        return true;
     }
 }

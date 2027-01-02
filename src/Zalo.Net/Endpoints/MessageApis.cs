@@ -56,7 +56,10 @@ public static class MessageApis
         bool isGroup = threadType == ZaloThreadType.Group;
         string serviceKey = isGroup ? "group" : "chat";
         string host = isGroup ? GetHost(session, "group", ZaloConstants.Hosts.Group) : GetHost(session, "chat", ZaloConstants.Hosts.Chat);
-        string path = isGroup ? "/api/group/sendmsg" : "/api/message/sms";
+        string? mentionJson = isGroup ? BuildMentionInfoJson(text, mentions) : null;
+        string path = isGroup
+            ? (!string.IsNullOrEmpty(mentionJson) ? "/api/group/mention" : "/api/group/sendmsg")
+            : "/api/message/sms";
         string pathAndQuery = $"{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
 
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -66,6 +69,7 @@ public static class MessageApis
                 ["message"] = text,
                 ["clientId"] = now,
                 ["grid"] = UndoApis.CleanGroupId(threadId),
+                ["imei"] = session.Material.Imei,
                 ["visibility"] = 0,
                 ["ttl"] = 0
             }
@@ -78,13 +82,9 @@ public static class MessageApis
                 ["toid"] = threadId
             };
 
-        if (isGroup)
+        if (isGroup && !string.IsNullOrEmpty(mentionJson))
         {
-            string? mentionJson = BuildMentionInfoJson(text, mentions);
-            if (!string.IsNullOrEmpty(mentionJson))
-            {
-                payload["mentionInfo"] = mentionJson;
-            }
+            payload["mentionInfo"] = mentionJson;
         }
 
         string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
@@ -196,34 +196,44 @@ public static class MessageApis
         ArgumentException.ThrowIfNullOrWhiteSpace(quoteSenderUid);
 
         bool isGroup = threadType == ZaloThreadType.Group;
+        string serviceKey = isGroup ? "group" : "chat";
         string host = isGroup ? GetHost(session, "group", ZaloConstants.Hosts.Group) : GetHost(session, "chat", ZaloConstants.Hosts.Chat);
         string path = isGroup ? "/api/group/quote" : "/api/message/quote";
-        string url = MakeUrl(host, path) + "&nretry=0";
+        string pathAndQuery = $"{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&nretry=0";
 
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        JsonNode qmsgIdNode = long.TryParse(quoteMsgId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long qIdNum)
+            ? JsonValue.Create(qIdNum)
+            : JsonValue.Create(quoteMsgId);
+        JsonNode qmsgCliIdNode = long.TryParse(quoteCliMsgId, NumberStyles.Integer, CultureInfo.InvariantCulture, out long qCliNum)
+            ? JsonValue.Create(qCliNum)
+            : JsonValue.Create(quoteCliMsgId);
+
         JsonObject payload = new()
         {
             ["message"] = text,
             ["clientId"] = now,
             ["qmsgOwner"] = quoteSenderUid,
-            ["qmsgId"] = quoteMsgId,
-            ["qmsgCliId"] = quoteCliMsgId,
+            ["qmsgId"] = qmsgIdNode,
+            ["qmsgCliId"] = qmsgCliIdNode,
             ["qmsgType"] = 1,
             ["qmsgTs"] = quoteTs > 0 ? quoteTs : now,
             ["qmsg"] = quoteContent ?? "",
+            ["imei"] = session.Material.Imei,
+            ["zsource"] = 101,
             ["ttl"] = 0
         };
 
         if (isGroup)
         {
-            payload["grid"] = threadId;
+            payload["grid"] = UndoApis.CleanGroupId(threadId);
             payload["visibility"] = 0;
+            payload["language"] = session.Material.Language;
             payload["qmsgAttach"] = /*lang=json,strict*/ "{\"msgBubbleLayoutType\":1}";
         }
         else
         {
             payload["toid"] = threadId;
-            payload["imei"] = session.Material.Imei;
         }
 
         string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
@@ -232,8 +242,13 @@ public static class MessageApis
             throw new ZaloApiException("Mã hóa tham số trích dẫn tin nhắn thất bại.");
         }
 
-        using FormUrlEncodedContent body = new([new KeyValuePair<string, string>("params", encryptedParams)]);
-        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: body, ct: ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            serviceKey,
+            host,
+            pathAndQuery,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
         JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false)
                       ?? throw new ZaloApiException("Invalid JSON response from SendQuoteAsync");
 
@@ -301,8 +316,9 @@ public static class MessageApis
 
         if (isGroup)
         {
-            payload["grid"] = threadId;
+            payload["grid"] = UndoApis.CleanGroupId(threadId);
             payload["visibility"] = 0;
+            payload["imei"] = session.Material.Imei;
         }
         else
         {
@@ -320,7 +336,15 @@ public static class MessageApis
         formData.Add(new StringContent(encryptedParams), "params");
 
         ByteArrayContent fileContent = new(imageBytes);
-        fileContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("image/png");
+        string mime = System.IO.Path.GetExtension(fileName).ToLowerInvariant() switch
+        {
+            ".jpg" or ".jpeg" => "image/jpeg",
+            ".webp" => "image/webp",
+            ".gif" => "image/gif",
+            ".bmp" => "image/bmp",
+            _ => "image/png",
+        };
+        fileContent.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(mime);
         formData.Add(fileContent, "chunkContent", fileName);
 
         using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, body: formData, ct: ct).ConfigureAwait(false);
@@ -369,37 +393,97 @@ public static class MessageApis
 
         string host = GetHost(session, "profile", ZaloConstants.Hosts.Profile);
         bool isSelf = string.Equals(userId, session.Uid, StringComparison.Ordinal);
-        string url = MakeUrl(host, isSelf ? "/api/social/profile/me" : "/api/social/friend/getprofiles/v2");
 
-        JsonObject payload = isSelf
-            ? new JsonObject
+        if (isSelf)
+        {
+            JsonObject mePayload = new()
             {
-                ["uid"] = userId,
-                ["imei"] = session.Material.Imei
-            }
-            : new JsonObject
-            {
-                ["phonebook_version"] = 0,
-                ["friend_pversion_map"] = new JsonArray($"{userId}_0"),
-                ["avatar_size"] = 120,
-                ["show_online_status"] = 1,
-                ["language"] = session.Material.Language,
+                ["avatar_size"] = 160,
                 ["imei"] = session.Material.Imei
             };
+            string? encMe = ZaloCipher.EncodeAes(session.Material.SecretKey, mePayload.ToJsonString());
+            if (string.IsNullOrEmpty(encMe))
+            {
+                throw new ZaloApiException("Failed to encrypt getUserInfo payload");
+            }
 
-        string? encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        if (string.IsNullOrEmpty(encryptedParams))
+            string mePath = $"/api/social/profile/me-v2?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={Uri.EscapeDataString(encMe)}&os=8";
+            using HttpResponseMessage meResp = await http.RequestWithFailoverAsync("profile", host, mePath, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+            JsonNode? meNode = await ZaloHttpClient.ReadJsonAsync(meResp, ct).ConfigureAwait(false);
+            JsonNode? meData = UnwrapUserProfileData(session, meNode, "getUserInfo");
+            (string meUid, string meName, string? meAvatar) = ExtractProfileFields(meData, userId);
+            if (!string.IsNullOrWhiteSpace(meName))
+            {
+                return (meUid, meName, meAvatar);
+            }
+        }
+
+        JsonObject v2Payload = new()
+        {
+            ["phonebook_version"] = 0,
+            ["friend_pversion_map"] = new JsonArray($"{userId}_0"),
+            ["avatar_size"] = 240,
+            ["show_online_status"] = 1,
+            ["language"] = session.Material.Language,
+            ["imei"] = session.Material.Imei
+        };
+
+        string? encryptedV2 = ZaloCipher.EncodeAes(session.Material.SecretKey, v2Payload.ToJsonString());
+        if (string.IsNullOrEmpty(encryptedV2))
         {
             throw new ZaloApiException("Failed to encrypt getUserInfo payload");
         }
 
-        string requestUrl = $"{url}&params={Uri.EscapeDataString(encryptedParams)}";
-        using HttpResponseMessage resp = await http.RequestAsync(requestUrl, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        string v2Path = $"/api/social/friend/getprofiles/v2?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            "profile",
+            host,
+            v2Path,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedV2)]),
+            ct: ct).ConfigureAwait(false);
         JsonNode? node = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? dataNode = UnwrapUserProfileData(session, node, "getUserInfo");
 
+        if (dataNode?["changed_profiles"] is JsonObject changedProfiles && changedProfiles.Count > 0)
+        {
+            JsonNode? matched = changedProfiles.FirstOrDefault(kv => kv.Key.StartsWith(userId, StringComparison.Ordinal)).Value
+                             ?? changedProfiles.FirstOrDefault().Value;
+            (string uid, string displayName, string? avatar) = ExtractProfileFields(matched, userId);
+            if (!string.IsNullOrWhiteSpace(displayName) || !string.IsNullOrWhiteSpace(avatar))
+            {
+                return (uid, displayName, avatar);
+            }
+        }
+
+        // Fallback for non-friend (1-1 stranger) profiles via GET /api/social/friend/getprofiles
+        JsonObject fallbackPayload = new()
+        {
+            ["friend_pversion_map"] = new JsonArray($"{userId}_0"),
+            ["avatar_size"] = 240,
+            ["show_online_status"] = 1,
+            ["language"] = session.Material.Language,
+            ["imei"] = session.Material.Imei
+        };
+        string? encFallback = ZaloCipher.EncodeAes(session.Material.SecretKey, fallbackPayload.ToJsonString());
+        if (!string.IsNullOrEmpty(encFallback))
+        {
+            string fallbackPath = $"/api/social/friend/getprofiles?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={Uri.EscapeDataString(encFallback)}&os=8";
+            using HttpResponseMessage fbResp = await http.RequestWithFailoverAsync("profile", host, fallbackPath, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+            JsonNode? fbNode = await ZaloHttpClient.ReadJsonAsync(fbResp, ct).ConfigureAwait(false);
+            JsonNode? fbData = UnwrapUserProfileData(session, fbNode, "getUserInfo");
+            JsonNode? profile = fbData?[userId] ?? fbData?["changed_profiles"]?[userId] ?? fbData;
+            return ExtractProfileFields(profile, userId);
+        }
+
+        return ExtractProfileFields(dataNode, userId);
+    }
+
+    private static JsonNode? UnwrapUserProfileData(ZaloSession session, JsonNode? node, string op)
+    {
         if (node?["data"] is null)
         {
-            throw new ZaloApiException(node?["error_message"]?.GetValue<string>() ?? "getUserInfo failed");
+            throw new ZaloApiException(node?["error_message"]?.GetValue<string>() ?? $"{op} failed");
         }
 
         JsonNode? dataNode = node["data"];
@@ -413,24 +497,35 @@ public static class MessageApis
             }
         }
 
-        dataNode = dataNode?["data"] ?? dataNode;
+        return dataNode?["data"] ?? dataNode;
+    }
 
-        if (!isSelf && dataNode?["changed_profiles"] is JsonObject changedProfiles)
+    private static (string Uid, string DisplayName, string? AvatarUrl) ExtractProfileFields(JsonNode? dataNode, string fallbackUserId)
+    {
+        static string? ReadIdOrStr(JsonNode? n)
         {
-            dataNode = changedProfiles.FirstOrDefault(kv => kv.Key.StartsWith(userId, StringComparison.Ordinal)).Value
-                    ?? changedProfiles.FirstOrDefault().Value;
+            if (n is not JsonValue v)
+            {
+                return null;
+            }
+            if (v.TryGetValue(out string? s))
+            {
+                return s;
+            }
+            return v.GetValueKind() == System.Text.Json.JsonValueKind.Number ? v.ToString() : null;
         }
 
-        string uid = dataNode?["uid"]?.GetValue<string>()
-                  ?? dataNode?["userId"]?.GetValue<string>()
-                  ?? userId;
-        string displayName = dataNode?["displayName"]?.GetValue<string>()
-                           ?? dataNode?["zaloName"]?.GetValue<string>()
-                           ?? dataNode?["dpName"]?.GetValue<string>()
-                           ?? dataNode?["name"]?.GetValue<string>()
+        string uid = ReadIdOrStr(dataNode?["uid"])
+                  ?? ReadIdOrStr(dataNode?["userId"])
+                  ?? ReadIdOrStr(dataNode?["id"])
+                  ?? fallbackUserId;
+        string displayName = ReadIdOrStr(dataNode?["displayName"])
+                           ?? ReadIdOrStr(dataNode?["zaloName"])
+                           ?? ReadIdOrStr(dataNode?["dpName"])
+                           ?? ReadIdOrStr(dataNode?["name"])
                            ?? "";
-        string? avatar = dataNode?["avatar"]?.GetValue<string>()
-                       ?? dataNode?["avatarUrl"]?.GetValue<string>();
+        string? avatar = ReadIdOrStr(dataNode?["avatar"])
+                       ?? ReadIdOrStr(dataNode?["avatarUrl"]);
 
         return (uid, displayName, avatar);
     }
@@ -817,8 +912,15 @@ public static class MessageApis
             ["data"] = new JsonArray(
                 (JsonNode)new JsonObject
                 {
-                    ["gmi"] = lastMsgId,
                     ["cmi"] = lastMsgId,
+                    ["gmi"] = lastMsgId,
+                    ["si"] = isGroup ? "" : clean,
+                    ["di"] = isGroup ? clean : "0",
+                    ["mt"] = "webchat",
+                    ["st"] = -1,
+                    ["at"] = -1,
+                    ["cmd"] = -1,
+                    ["ts"] = -1,
                 })
         };
 

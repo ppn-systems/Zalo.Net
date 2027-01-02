@@ -37,17 +37,13 @@ public static class StickerApis
         ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
 
         bool isGroup = type == ZaloThreadType.Group;
+        string serviceKey = isGroup ? "group" : "chat";
         string endpointHost = isGroup
             ? (session.ServiceMap.TryGetValue("group", out string[]? gHosts) && gHosts.Length > 0 ? gHosts[0] : ZaloConstants.Hosts.Group)
             : (session.ServiceMap.TryGetValue("chat", out string[]? cHosts) && cHosts.Length > 0 ? cHosts[0] : ZaloConstants.Hosts.Chat);
 
-        if (!endpointHost.StartsWith("http", StringComparison.OrdinalIgnoreCase))
-        {
-            endpointHost = $"https://{endpointHost}";
-        }
-
         string path = isGroup ? "/api/group/sticker" : "/api/message/sticker";
-        string url = $"{endpointHost.TrimEnd('/')}{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&nretry=0";
+        string pathAndQuery = $"{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&nretry=0";
 
         long clientId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         JsonObject payload = new()
@@ -62,7 +58,7 @@ public static class StickerApis
 
         if (isGroup)
         {
-            payload["grid"] = threadId;
+            payload["grid"] = UndoApis.CleanGroupId(threadId);
         }
         else
         {
@@ -75,16 +71,20 @@ public static class StickerApis
             throw new ZaloApiException("Mã hóa tham số gửi sticker thất bại.");
         }
 
-        Dictionary<string, string> formBody = new()
-        {
-            ["params"] = encryptedParams
-        };
-
-        using HttpResponseMessage resp = await http.RequestAsync(url, HttpMethod.Post, new FormUrlEncodedContent(formBody), ct: ct).ConfigureAwait(false);
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            serviceKey,
+            endpointHost,
+            pathAndQuery,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
 
         if (!resp.IsSuccessStatusCode)
         {
-            throw new ZaloApiException($"Gửi sticker thất bại với mã HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}");
+            throw new ZaloApiException($"Gửi sticker thất bại với mã HTTP {(int)resp.StatusCode} {resp.ReasonPhrase}")
+            {
+                HttpStatus = (int)resp.StatusCode
+            };
         }
 
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
@@ -93,7 +93,7 @@ public static class StickerApis
         if (errorCode != 0)
         {
             string msg = root?["error_message"]?.GetValue<string>() ?? json?["error_message"]?.GetValue<string>() ?? "Không rõ nguyên nhân";
-            throw new ZaloApiException($"Zalo Server báo lỗi gửi sticker ({errorCode}): {msg}");
+            throw new ZaloApiException($"Zalo Server báo lỗi gửi sticker ({errorCode}): {msg}", errorCode);
         }
 
         if (ZaloDiagnosticsEvents.Source.IsEnabled(ZaloDiagnosticsEvents.Message.StickerSent))
@@ -703,5 +703,247 @@ public static class StickerApis
             }
         }
         return fallback;
+    }
+
+    public static async Task<IReadOnlyList<ZaloGiphyCategory>> GetGiphyCategoriesAsync(
+        ZaloHttpClient http, ZaloSession session, int offset = 0, int limit = 10, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = session.ServiceMap.TryGetValue("sticker", out string[]? sHosts) && sHosts.Length > 0
+            ? sHosts[0]
+            : ZaloConstants.Hosts.Sticker;
+
+        JsonObject payload = new()
+        {
+            ["offset"] = offset,
+            ["limit"] = limit,
+        };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/message/giphy/cates?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("sticker", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? data = root?["data"] ?? root;
+
+        List<ZaloGiphyCategory> results = [];
+        if (data?["data_list"] is JsonArray arr)
+        {
+            foreach (JsonNode? item in arr)
+            {
+                if (item is not JsonObject obj)
+                {
+                    continue;
+                }
+                List<string> kws = [];
+                if (obj["keywords"] is JsonArray kwArr)
+                {
+                    foreach (JsonNode? k in kwArr)
+                    {
+                        if (k?.ToString() is { Length: > 0 } ks)
+                        {
+                            kws.Add(ks);
+                        }
+                    }
+                }
+                results.Add(new ZaloGiphyCategory(
+                    ParseInt(obj["id"]),
+                    obj["name"]?.ToString() ?? "",
+                    obj["enName"]?.ToString() ?? "",
+                    obj["icon"]?.ToString() ?? "",
+                    ParseInt(obj["type"]),
+                    kws));
+            }
+        }
+        return results;
+    }
+
+    public static async Task<IReadOnlyList<ZaloGiphyDictionaryEntry>> GetGiphyDictionariesAsync(
+        ZaloHttpClient http, ZaloSession session, int offset = 0, int limit = 10, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = session.ServiceMap.TryGetValue("sticker", out string[]? sHosts) && sHosts.Length > 0
+            ? sHosts[0]
+            : ZaloConstants.Hosts.Sticker;
+
+        JsonObject payload = new()
+        {
+            ["offset"] = offset,
+            ["limit"] = limit,
+            ["imei"] = session.Material.Imei,
+        };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/message/giphy/dicts?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("sticker", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? data = root?["data"] ?? root;
+
+        static List<string> ReadStrList(JsonNode? n)
+        {
+            List<string> list = [];
+            if (n is JsonArray a)
+            {
+                foreach (JsonNode? x in a)
+                {
+                    if (x?.ToString() is { Length: > 0 } s)
+                    {
+                        list.Add(s);
+                    }
+                }
+            }
+            return list;
+        }
+
+        List<ZaloGiphyDictionaryEntry> results = [];
+        if (data?["data_list"] is JsonArray arr)
+        {
+            foreach (JsonNode? item in arr)
+            {
+                if (item is not JsonObject obj)
+                {
+                    continue;
+                }
+                results.Add(new ZaloGiphyDictionaryEntry(
+                    obj["id"]?.ToString() ?? "",
+                    ReadStrList(obj["enKeywords"]),
+                    ReadStrList(obj["viKeywords"])));
+            }
+        }
+        return results;
+    }
+
+    public static async Task<IReadOnlyList<ZaloGiphyGif>> GetGiphyTrendingAsync(
+        ZaloHttpClient http, ZaloSession session, int offset = 0, int limit = 10, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = session.ServiceMap.TryGetValue("sticker", out string[]? sHosts) && sHosts.Length > 0
+            ? sHosts[0]
+            : ZaloConstants.Hosts.Sticker;
+
+        JsonObject payload = new()
+        {
+            ["offset"] = offset,
+            ["limit"] = limit,
+            ["imei"] = session.Material.Imei,
+        };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/message/giphy/trending?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("sticker", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+        return ParseGiphyGifs(root?["data"] ?? root);
+    }
+
+    public static async Task<IReadOnlyList<ZaloGiphyGif>> SearchGiphyGifsAsync(
+        ZaloHttpClient http, ZaloSession session, string keyword, int offset = 0, int limit = 10, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(keyword);
+
+        string primaryHost = session.ServiceMap.TryGetValue("sticker", out string[]? sHosts) && sHosts.Length > 0
+            ? sHosts[0]
+            : ZaloConstants.Hosts.Sticker;
+
+        JsonObject payload = new()
+        {
+            ["keyword"] = keyword.Trim(),
+            ["offset"] = offset,
+            ["limit"] = limit,
+        };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/message/giphy/search?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("sticker", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+        return ParseGiphyGifs(root?["data"] ?? root);
+    }
+
+    public static async Task<IReadOnlyList<ZaloTenorSticker>> GetTenorStickerMappingAsync(
+        ZaloHttpClient http, ZaloSession session, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = session.ServiceMap.TryGetValue("sticker", out string[]? sHosts) && sHosts.Length > 0
+            ? sHosts[0]
+            : ZaloConstants.Hosts.Sticker;
+
+        JsonObject payload = new() { ["imei"] = session.Material.Imei };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/message/sticker/tenor/mapping?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("sticker", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? data = root?["data"] ?? root;
+
+        List<ZaloTenorSticker> results = [];
+        if (data?["tenor_sticker_map"] is JsonObject mapObj)
+        {
+            foreach (KeyValuePair<string, JsonNode?> kvp in mapObj)
+            {
+                if (kvp.Value is not JsonObject obj)
+                {
+                    continue;
+                }
+                results.Add(new ZaloTenorSticker(
+                    obj["id"]?.ToString() ?? kvp.Key,
+                    ParseInt(obj["cid"]),
+                    ParseInt(obj["eid"])));
+            }
+        }
+        return results;
+    }
+
+    private static List<ZaloGiphyGif> ParseGiphyGifs(JsonNode? data)
+    {
+        static ZaloGiphyMedia? ParseMedia(JsonNode? n)
+        {
+            if (n is not JsonObject obj)
+            {
+                return null;
+            }
+            string url = obj["url"]?.ToString() ?? "";
+            if (string.IsNullOrEmpty(url))
+            {
+                return null;
+            }
+            return new ZaloGiphyMedia(url, ParseInt(obj["width"]), ParseInt(obj["height"]));
+        }
+
+        List<ZaloGiphyGif> results = [];
+        if (data?["data_list"] is JsonArray arr)
+        {
+            foreach (JsonNode? item in arr)
+            {
+                if (item is not JsonObject obj)
+                {
+                    continue;
+                }
+                string id = obj["id"]?.ToString() ?? "";
+                if (string.IsNullOrEmpty(id))
+                {
+                    continue;
+                }
+                results.Add(new ZaloGiphyGif(
+                    id,
+                    ParseMedia(obj["original"]),
+                    ParseMedia(obj["normal"]),
+                    ParseMedia(obj["hd"]),
+                    ParseMedia(obj["preview"])));
+            }
+        }
+        return results;
     }
 }

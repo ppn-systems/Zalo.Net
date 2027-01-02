@@ -207,6 +207,273 @@ public sealed class ZaloWsListenerTests
         Assert.Equal(ZaloThreadType.Group, events[1].ThreadType);
     }
 
+    [Fact]
+    public async Task Cmd1Frame_WithAuthError102_ReturnsSessionExpired()
+    {
+        ZaloWsListener listener = new(MakeSession(), _ => { }, _ => { });
+        byte[] body = Encoding.UTF8.GetBytes("""{"error_code":102,"key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}""");
+        byte[] frame = [0x01, 0x01, 0x00, 0x01, .. body];
+
+        MethodInfo method = typeof(ZaloWsListener).GetMethod("DispatchFrameAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        object state = Activator.CreateInstance(typeof(ZaloWsListener).GetNestedType("CipherState", BindingFlags.NonPublic)!)!;
+        Task<ZaloWsListener.DisconnectReason?> task = (Task<ZaloWsListener.DisconnectReason?>)method.Invoke(listener, [frame, state, CancellationToken.None])!;
+        ZaloWsListener.DisconnectReason? reason = await task;
+
+        Assert.Equal(ZaloWsListener.DisconnectReason.SessionExpired, reason);
+    }
+
+    [Fact]
+    public async Task Cmd601Frame_GroupControlEvents_RaiseOnGroupEvent_AndVoiceDoneRegistersUrl()
+    {
+        List<ZaloGroupEvent> groupEvents = [];
+        ZaloWsListener listener = new(MakeSession(), _ => { }, _ => { })
+        {
+            OnGroupEvent = groupEvents.Add,
+        };
+
+        const string payload = """
+            {"data":{"controls":[
+                {"content":{"act_type":"group","act":"join","data":{"groupId":"g999","sourceId":"1001","groupName":"Team A","updateMembers":[{"id":"1002","dName":"Binh"}]}}},
+                {"content":{"act_type":"group","act":"leave","data":{"groupId":"999","sourceId":"1001","extraData":{"prjName":"zalo"}}}},
+                {"content":{"act_type":"voice_aac_success","fileId":"voice-fid-1","data":{"6":"https://cdn.test/v1.aac"}}}
+            ]}}
+            """;
+        byte[] frame = BuildFrame(cmd: 601, subCmd: 0, bodyJson: payload, encrypt: 0, keyBytes: null);
+        await InvokeDispatch(listener, frame);
+
+        Assert.Equal(2, groupEvents.Count);
+        Assert.Equal(ZaloGroupEventKind.Join, groupEvents[0].Kind);
+        Assert.Equal("999", groupEvents[0].GroupId);
+        Assert.Equal("Binh", groupEvents[0].UpdatedMembers![0].DisplayName);
+
+        Assert.Equal(ZaloGroupEventKind.Disband, groupEvents[1].Kind);
+        Assert.True(groupEvents[1].IsDisbanded);
+
+        Assert.True(ZaloFileDoneRegistry.TryGet("voice-fid-1", out string? voiceUrl));
+        Assert.Equal("https://cdn.test/v1.aac", voiceUrl);
+    }
+
+    [Fact]
+    public async Task DispatchFrameAsync_RealtimeEvents_551_Undo_Reaction_Typing_Receipt_Sync()
+    {
+        List<ZaloMessageEvent> messages = [];
+        List<ZaloUndoEvent> undos = [];
+        List<ZaloReactionEvent> reactions = [];
+        List<ZaloTypingEvent> typings = [];
+        List<ZaloReceiptEvent> receipts = [];
+        List<ZaloConversationSyncEvent> syncs = [];
+
+        ZaloWsListener listener = new(MakeSession(), messages.Add, _ => { })
+        {
+            OnMessageUndone = undos.Add,
+            OnReactionEvent = reactions.Add,
+            OnTypingEvent = typings.Add,
+            OnReceiptEvent = receipts.Add,
+            OnConversationSyncEvent = syncs.Add,
+        };
+
+        // cmd 551: self-sent message from mobile + recall (deleteMsg) must emit BOTH MessageReceived and MessageUndone
+        await InvokeDispatch(listener, BuildFrame(551, 0, """{"data":{"msgs":[{"msgId":"m551","cliMsgId":"c551","uidFrom":"0","idTo":"222","msgType":"webchat","ts":"1700000000000","content":"Hi from phone"}]}}""", 0));
+        await InvokeDispatch(listener, BuildFrame(501, 0, """{"data":{"msgs":[{"msgId":"m-undo","cliMsgId":"c-undo","uidFrom":"222","idTo":"uid","msgType":"chat.undo","ts":"1700000000001","content":{"deleteMsg":1,"globalMsgId":"g100","cliMsgId":"c100"}}]}}""", 0));
+
+        // cmd 612: reactions
+        await InvokeDispatch(listener, BuildFrame(612, 0, """{"data":{"reacts":[{"actionId":"a1","msgId":"rm1","cliMsgId":"rc1","uidFrom":"222","idTo":"uid","ts":"1700000000002","content":"{\"rMsg\":[{\"gMsgID\":\"g100\",\"cMsgID\":\"c100\",\"msgType\":1}],\"rIcon\":\"/-heart\",\"rType\":5}"}],"reactGroups":[]}}""", 0));
+
+        // cmd 602: braceless typing action
+        await InvokeDispatch(listener, BuildFrame(602, 0, """{"data":{"actions":[{"act_type":"typing","act":"typing","data":"\"uid\":\"222\",\"ts\":\"1700000000003\",\"isPC\":1"}]}}""", 0));
+
+        // cmd 502 / 522: delivered and seen receipts
+        await InvokeDispatch(listener, BuildFrame(502, 0, """{"data":{"delivereds":[{"msgId":"m1","realMsgId":"rm1","deliveredUids":["222"],"mSTs":1700000000004}],"seens":[{"msgId":"m1","realMsgId":"rm1","idTo":"222","mSTs":1700000000005}]}}""", 0));
+        await InvokeDispatch(listener, BuildFrame(522, 0, """{"data":{"delivereds":[],"groupSeens":[{"msgId":"gm1","groupId":"g99","seenUids":["222","uid"]}]}}""", 0));
+
+        // cmd 601: mute, archived_chat, 1-1 pin_create
+        await InvokeDispatch(listener, BuildFrame(601, 0, """{"data":{"controls":[{"content":{"act_type":"mute","act":"set","data":{"toId":"222","muteType":1,"duration":-1}}},{"content":{"act_type":"archived_chat","act":"update","data":{"version":12}}},{"content":{"act_type":"fr","act":"pin_create","data":{"conversationId":"222","actorId":"uid","version":4,"topic":{"id":"top1"}}}}]}}""", 0));
+
+        Assert.Equal(2, messages.Count);
+        Assert.True(messages[0].IsSelf);
+        Assert.Equal("m551", messages[0].MsgId);
+
+        ZaloUndoEvent undo = Assert.Single(undos);
+        Assert.Equal("222", undo.ThreadId);
+        Assert.Equal("g100", undo.GlobalMsgId);
+
+        ZaloReactionEvent react = Assert.Single(reactions);
+        Assert.Equal("/-heart", react.ReactionIcon);
+        Assert.Equal("g100", react.TargetGlobalMsgId);
+
+        ZaloTypingEvent typing = Assert.Single(typings);
+        Assert.Equal("222", typing.UserId);
+        Assert.True(typing.IsPc);
+
+        Assert.Equal(3, receipts.Count);
+        Assert.Equal(ZaloReceiptKind.Delivered, receipts[0].Kind);
+        Assert.Equal(ZaloReceiptKind.Seen, receipts[1].Kind);
+        Assert.True(receipts[2].IsSelf);
+
+        Assert.Equal(3, syncs.Count);
+        Assert.Equal(ZaloConversationSyncKind.MuteChanged, syncs[0].Kind);
+        Assert.True(syncs[0].IsActive);
+        Assert.Equal(ZaloConversationSyncKind.ArchiveChanged, syncs[1].Kind);
+        Assert.Equal(12, syncs[1].Version);
+        Assert.Equal(ZaloConversationSyncKind.PinCreated, syncs[2].Kind);
+        Assert.Equal("top1", syncs[2].TopicId);
+    }
+
+    [Fact]
+    public async Task DispatchFrameAsync_SyncAndVoipEvents_AreParsedAndDispatched()
+    {
+        List<ZaloSyncControlEvent> syncControls = [];
+        List<ZaloVoipEvent> voipEvents = [];
+
+        ZaloSession session = MakeSession();
+        ZaloWsListener listener = new(session, _ => { }, _ => { })
+        {
+            OnSyncEvent = syncControls.Add,
+            OnVoipEvent = voipEvents.Add,
+        };
+
+        const string syncJson = """
+            {
+              "data": {
+                "controls": [
+                  {
+                    "content": {
+                      "act_type": "transfer_sync2",
+                      "act": "done",
+                      "data": { "total": 42, "reqId": "s1" }
+                    }
+                  },
+                  {
+                    "content": {
+                      "act_type": "voip",
+                      "act": "offer",
+                      "data": {
+                        "callId": 987654,
+                        "callerId": "uid",
+                        "calleeId": "peer1",
+                        "callType": 3,
+                        "params": "{\"sdp\":\"v=0\"}"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+            """;
+        await InvokeDispatch(listener, BuildFrame(601, 1, syncJson, encrypt: 0));
+
+        ZaloSyncControlEvent syncEvt = Assert.Single(syncControls);
+        Assert.Equal("transfer_sync2", syncEvt.ActType);
+        Assert.Equal("done", syncEvt.Action);
+        Assert.Contains("\"total\":42", syncEvt.RawDataJson, StringComparison.Ordinal);
+
+        ZaloVoipEvent voipEvt = Assert.Single(voipEvents);
+        Assert.Equal("offer", voipEvt.Action);
+        Assert.Equal(987654L, voipEvt.CallId);
+        Assert.Equal("uid", voipEvt.CallerUid);
+        Assert.Equal("peer1", voipEvt.CalleeUid);
+        Assert.Equal(ZaloCallType.DirectVideo, voipEvt.CallType);
+        Assert.True(voipEvt.IsSelf);
+        Assert.Contains("v=0", voipEvt.RawDataJson, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task RunAsync_SendRequestAsync_CorrelatesCmd590ResponseByReqId()
+    {
+        int port;
+        using (System.Net.Sockets.TcpListener probe = new(System.Net.IPAddress.Loopback, 0))
+        {
+            probe.Start();
+            port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+        }
+
+        string httpPrefix = $"http://127.0.0.1:{port}/ws/";
+        string wsUrl = $"ws://127.0.0.1:{port}/ws/";
+
+        using System.Net.HttpListener server = new();
+        server.Prefixes.Add(httpPrefix);
+        server.Start();
+
+        using CancellationTokenSource cts = new(TimeSpan.FromSeconds(10));
+        Task serverTask = Task.Run(async () =>
+        {
+            System.Net.HttpListenerContext ctx = await server.GetContextAsync().WaitAsync(cts.Token).ConfigureAwait(false);
+            System.Net.WebSockets.HttpListenerWebSocketContext wsCtx = await ctx.AcceptWebSocketAsync(null).ConfigureAwait(false);
+            System.Net.WebSockets.WebSocket serverWs = wsCtx.WebSocket;
+
+            byte[] buf = new byte[4096];
+            while (serverWs.State == System.Net.WebSockets.WebSocketState.Open && !cts.IsCancellationRequested)
+            {
+                System.Net.WebSockets.WebSocketReceiveResult recv = await serverWs.ReceiveAsync(buf, cts.Token).ConfigureAwait(false);
+                if (recv.MessageType == System.Net.WebSockets.WebSocketMessageType.Close)
+                {
+                    break;
+                }
+
+                if (recv.Count < 4)
+                {
+                    continue;
+                }
+
+                int cmd = buf[1] | (buf[2] << 8);
+                int subCmd = buf[3];
+                if (cmd != 590)
+                {
+                    continue;
+                }
+
+                string bodyStr = Encoding.UTF8.GetString(buf, 4, recv.Count - 4);
+                System.Text.Json.Nodes.JsonNode? reqNode = System.Text.Json.Nodes.JsonNode.Parse(bodyStr);
+                string reqId = reqNode?["reqId"]?.GetValue<string>() ?? "";
+
+                string replyJson = $$$"""{"reqId":"{{{reqId}}}","data":{"ok":true,"synced":12}}""";
+                byte[] replyBody = Encoding.UTF8.GetBytes(replyJson);
+                byte[] replyFrame = new byte[4 + replyBody.Length];
+                replyFrame[0] = 0x01;
+                replyFrame[1] = 590 & 0xFF;
+                replyFrame[2] = (590 >> 8) & 0xFF;
+                replyFrame[3] = (byte)subCmd;
+                replyBody.CopyTo(replyFrame, 4);
+
+                await serverWs.SendAsync(replyFrame, System.Net.WebSockets.WebSocketMessageType.Binary, true, cts.Token).ConfigureAwait(false);
+            }
+        }, cts.Token);
+
+        TaskCompletionSource connectedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ZaloSession session = MakeSession();
+        ZaloWsListener listener = new(session, _ => { }, status =>
+        {
+            if (status.Status == ZaloConnectionStatus.Connected)
+            {
+                _ = connectedTcs.TrySetResult();
+            }
+        });
+
+        Task<ZaloWsListener.DisconnectReason> runTask = listener.RunAsync(wsUrl, cts.Token);
+        await connectedTcs.Task.WaitAsync(cts.Token);
+
+        System.Text.Json.Nodes.JsonNode? response = await listener.SendRequestAsync(
+            590,
+            1,
+            new System.Text.Json.Nodes.JsonObject { ["action"] = "sync" },
+            TimeSpan.FromSeconds(5),
+            cts.Token);
+
+        Assert.NotNull(response);
+        Assert.True(response["data"]?["ok"]?.GetValue<bool>());
+        Assert.Equal(12, response["data"]?["synced"]?.GetValue<int>());
+
+        await cts.CancelAsync();
+        _ = await runTask;
+        try
+        {
+            await serverTask;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
     private static ZaloSession MakeSession(string? cipherKey = null) =>
         new(new ZaloSessionMaterial("[]", cipherKey ?? "", "imei", "uid", "ua"),
             "uid", ["wss://ws.zalo.me"], new Dictionary<string, string[]>(), 20_000);

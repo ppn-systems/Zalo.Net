@@ -36,7 +36,9 @@ public static class ConversationApis
             ? cHosts[0]
             : ZaloConstants.Hosts.Conversation;
 
-        string path = $"/api/pinconvers/list?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        JsonObject body = new() { ["imei"] = session.Material.Imei };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, body.ToJsonString()));
+        string path = $"/api/pinconvers/list?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("conversation", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
         JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
@@ -1031,5 +1033,274 @@ public static class ConversationApis
         {
             throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"ResetHiddenConversPin failed ({errorCode})", errorCode);
         }
+    }
+
+    /// <summary>
+    /// Fetches the archived ("Khác") conversation list (<c>GET /api/archivedchat/list</c>, cmd 12076).
+    /// </summary>
+    public static async Task<ZaloArchivedChatSnapshot> GetArchivedChatsAsync(
+        ZaloHttpClient http, ZaloSession session, long version = 0, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = session.GetServiceUrl("label") ?? ZaloConstants.Hosts.Label;
+        JsonObject payload = new()
+        {
+            ["version"] = version,
+            ["imei"] = session.Material.Imei,
+        };
+
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/archivedchat/list?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("label", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
+        if (errorCode != 0)
+        {
+            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"GetArchivedChats failed ({errorCode})", errorCode);
+        }
+
+        JsonNode? data = root?["data"] ?? root;
+        if (data is JsonValue sv && sv.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s))
+        {
+            try { data = JsonNode.Parse(s); } catch { }
+        }
+
+        long resVersion = data?["version"]?.GetValue<long>() ?? 0;
+        List<ZaloArchivedChatItem>? items = null;
+        if (data?["items"] is JsonArray itemsArr)
+        {
+            items = new List<ZaloArchivedChatItem>(itemsArr.Count);
+            foreach (JsonNode? item in itemsArr)
+            {
+                if (item is null)
+                {
+                    continue;
+                }
+                string? rawId = item["id"]?.ToString();
+                if (string.IsNullOrWhiteSpace(rawId) || rawId == "0")
+                {
+                    continue;
+                }
+                int typeVal = item["type"]?.GetValue<int>() ?? 0;
+                ZaloThreadType tt = typeVal == 1 ? ZaloThreadType.Group : ZaloThreadType.User;
+                items.Add(new ZaloArchivedChatItem(UndoApis.CleanGroupId(rawId), tt));
+            }
+        }
+
+        return new ZaloArchivedChatSnapshot(resVersion, items);
+    }
+
+    /// <summary>
+    /// Moves a conversation between "Ưu tiên" and "Khác" (<c>POST /api/archivedchat/update</c>, cmd 12077).
+    /// </summary>
+    public static async Task<ZaloArchivedChatUpdateResult> SetArchivedChatAsync(
+        ZaloHttpClient http, ZaloSession session,
+        string threadId, ZaloThreadType threadType, bool archive, long version = 0,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(threadId);
+
+        string clean = UndoApis.CleanGroupId(threadId);
+        if (string.IsNullOrEmpty(clean) || clean == "0")
+        {
+            throw new ArgumentException("Thread ID is invalid.", nameof(threadId));
+        }
+
+        string primaryHost = session.GetServiceUrl("label") ?? ZaloConstants.Hosts.Label;
+        JsonObject payload = new()
+        {
+            ["ids"] = new JsonArray(
+                (JsonNode)new JsonObject
+                {
+                    ["id"] = clean,
+                    ["type"] = threadType == ZaloThreadType.Group ? 1 : 0,
+                }),
+            ["version"] = version,
+            ["actionType"] = archive ? 0 : 1,
+            ["imei"] = session.Material.Imei,
+        };
+
+        string encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
+        string path = $"/api/archivedchat/update?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
+            "label",
+            primaryHost,
+            path,
+            HttpMethod.Post,
+            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            ct: ct).ConfigureAwait(false);
+
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
+        if (errorCode != 0)
+        {
+            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"SetArchivedChat failed ({errorCode})", errorCode);
+        }
+
+        JsonNode? data = root?["data"] ?? root;
+        long resVersion = data?["version"]?.GetValue<long>() ?? 0;
+        bool needSync = (data?["needSync"]?.GetValue<bool>() ?? false) || (data?["needResync"]?.GetValue<bool>() ?? false);
+        return new ZaloArchivedChatUpdateResult(resVersion, needSync);
+    }
+
+    /// <summary>
+    /// Fetches account privacy and inbox settings (<c>GET /api/setting/me</c>, cmd 12113).
+    /// </summary>
+    public static async Task<IReadOnlyDictionary<string, int>> GetSettingsAsync(
+        ZaloHttpClient http, ZaloSession session, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string path = $"/api/setting/me?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("login", ZaloConstants.Hosts.Login, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
+        if (errorCode != 0)
+        {
+            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"GetSettings failed ({errorCode})", errorCode);
+        }
+
+        JsonNode? data = root?["data"] ?? root;
+        if (data is JsonValue sv && sv.TryGetValue(out string? s) && !string.IsNullOrWhiteSpace(s))
+        {
+            try { data = JsonNode.Parse(s); } catch { }
+        }
+
+        Dictionary<string, int> settings = new(StringComparer.Ordinal);
+        void CollectObject(JsonNode? node)
+        {
+            if (node is not JsonObject obj)
+            {
+                return;
+            }
+            foreach (KeyValuePair<string, JsonNode?> kvp in obj)
+            {
+                if (kvp.Value is not JsonValue val)
+                {
+                    continue;
+                }
+                if (val.TryGetValue(out int iv))
+                {
+                    settings[kvp.Key] = iv;
+                }
+                else if (val.TryGetValue(out bool bv))
+                {
+                    settings[kvp.Key] = bv ? 1 : 0;
+                }
+            }
+        }
+
+        CollectObject(data);
+        CollectObject(data?["setting"]);
+        CollectObject(data?["privacy_settings"]);
+        return settings;
+    }
+
+    /// <summary>
+    /// Lists all hidden conversations and the encrypted PIN hash (<c>GET /api/hiddenconvers/get-all</c>).
+    /// </summary>
+    public static async Task<ZaloHiddenConversationsSnapshot> GetHiddenConversationsAsync(
+        ZaloHttpClient http, ZaloSession session, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = session.ServiceMap.TryGetValue("conversation", out string[]? cHosts) && cHosts.Length > 0
+            ? cHosts[0]
+            : ZaloConstants.Hosts.Conversation;
+        JsonObject payload = new() { ["imei"] = session.Material.Imei };
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
+        string path = $"/api/hiddenconvers/get-all?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("conversation", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
+        if (errorCode != 0)
+        {
+            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"GetHiddenConversations failed ({errorCode})", errorCode);
+        }
+
+        JsonNode? data = root?["data"] ?? root;
+        string pin = data?["pin"]?.GetValue<string>() ?? "";
+        List<ZaloHiddenThread> threads = [];
+        if (data?["threads"] is JsonArray arr)
+        {
+            foreach (JsonNode? item in arr)
+            {
+                if (item is not JsonObject obj)
+                {
+                    continue;
+                }
+                string? tid = obj["thread_id"]?.ToString();
+                if (string.IsNullOrWhiteSpace(tid))
+                {
+                    continue;
+                }
+                bool isGroup = (obj["is_group"]?.GetValue<int>() ?? 0) == 1;
+                threads.Add(new ZaloHiddenThread(tid, isGroup));
+            }
+        }
+
+        return new ZaloHiddenConversationsSnapshot(pin, threads);
+    }
+
+    /// <summary>
+    /// Lists conversations that have disappearing messages configured (<c>GET /api/conv/autodelete/getConvers</c>).
+    /// </summary>
+    public static async Task<IReadOnlyList<ZaloAutoDeleteConversation>> GetAutoDeleteConversationsAsync(
+        ZaloHttpClient http, ZaloSession session, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        ArgumentNullException.ThrowIfNull(session);
+
+        string primaryHost = session.ServiceMap.TryGetValue("conversation", out string[]? cHosts) && cHosts.Length > 0
+            ? cHosts[0]
+            : ZaloConstants.Hosts.Conversation;
+        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, "{}"));
+        string path = $"/api/conv/autodelete/getConvers?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+
+        using HttpResponseMessage resp = await http.RequestWithFailoverAsync("conversation", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
+        JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
+        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
+        if (errorCode != 0)
+        {
+            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"GetAutoDeleteConversations failed ({errorCode})", errorCode);
+        }
+
+        JsonNode? data = root?["data"] ?? root;
+        List<ZaloAutoDeleteConversation> results = [];
+        if (data?["convers"] is JsonArray arr)
+        {
+            foreach (JsonNode? item in arr)
+            {
+                if (item is not JsonObject obj)
+                {
+                    continue;
+                }
+                string? destId = obj["destId"]?.ToString();
+                if (string.IsNullOrWhiteSpace(destId))
+                {
+                    continue;
+                }
+                bool isGroup = obj["isGroup"]?.GetValue<bool>() ?? false;
+                long ttl = obj["ttl"]?.GetValue<long>() ?? 0;
+                long createdAt = obj["createdAt"]?.GetValue<long>() ?? 0;
+                results.Add(new ZaloAutoDeleteConversation(destId, isGroup, ttl, createdAt));
+            }
+        }
+
+        return results;
     }
 }
