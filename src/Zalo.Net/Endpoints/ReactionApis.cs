@@ -2,7 +2,6 @@
 // Licensed under the Apache License, Version 2.0.
 
 using System;
-using System.Collections.Generic;
 using System.Net.Http;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -86,12 +85,8 @@ public static class ReactionApis
         ArgumentException.ThrowIfNullOrWhiteSpace(cliMsgId);
 
         bool isGroup = type == ZaloThreadType.Group;
-        string endpointHost = session.ServiceMap.TryGetValue("reaction", out string[]? rHosts) && rHosts.Length > 0
-            ? rHosts[0]
-            : ZaloConstants.Hosts.Reaction;
-
-        string path = isGroup ? "/api/group/reaction" : "/api/message/reaction";
-        string pathAndQuery = $"{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        string endpointHost = EndpointSupport.GetHost(session, "reaction", ZaloConstants.Hosts.Reaction);
+        string pathAndQuery = EndpointSupport.MakePathAndQuery(isGroup ? "/api/group/reaction" : "/api/message/reaction");
 
         (int rType, string icon) = GetReactionDetails(reaction);
 
@@ -150,7 +145,7 @@ public static class ReactionApis
             endpointHost,
             pathAndQuery,
             HttpMethod.Post,
-            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            () => EndpointSupport.CreateParamsForm(encryptedParams),
             ct: ct).ConfigureAwait(false);
 
         if (!resp.IsSuccessStatusCode)
@@ -162,7 +157,7 @@ public static class ReactionApis
         }
 
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
         int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? -1;
         if (errorCode != 0)
         {

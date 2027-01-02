@@ -10,7 +10,6 @@ using System.Threading.Tasks;
 using Zalo.Net.Auth;
 using Zalo.Net.Contracts;
 using Zalo.Net.Contracts.Exceptions;
-using Zalo.Net.Cryptography;
 
 namespace Zalo.Net.Endpoints;
 
@@ -35,20 +34,12 @@ internal static class VoipApis
 
         (string endpointPath, JsonObject wirePayload) = BuildSignalRequest(command, input, session.Material.Imei, session.Uid);
         string host = session.GetServiceUrl("voice_call") ?? session.GetServiceUrl("voicecall") ?? ZaloConstants.Hosts.VoiceCall;
-        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, wirePayload.ToJsonString()));
-        string path = $"{endpointPath}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+        string path = EndpointSupport.MakeEncryptedGetPath(endpointPath, session.Material.SecretKey, wirePayload.ToJsonString());
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("voice_call", host, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
-        int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
-        if (errorCode != 0)
-        {
-            string msg = root?["error_message"]?.GetValue<string>()
-                ?? json?["error_message"]?.GetValue<string>()
-                ?? $"VoIP signal {(int)command} failed ({errorCode})";
-            throw new ZaloApiException(msg, errorCode);
-        }
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
+        EndpointSupport.EnsureSuccess(root, json, $"VoIP signal {(int)command}");
 
         return NormalizeVoicecallData(root?["data"] ?? json?["data"]);
     }

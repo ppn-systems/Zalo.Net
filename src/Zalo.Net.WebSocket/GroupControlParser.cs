@@ -3,8 +3,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Globalization;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using Zalo.Net.Contracts;
 
@@ -159,35 +157,11 @@ internal static class GroupControlParser
     }
 
     private static string? ReadString(JsonNode? node)
-        => node is JsonValue val && val.TryGetValue(out string? s) ? s : null;
+        => WsJsonHelpers.ReadString(node);
 
     private static string ReadId(JsonNode? node)
-    {
-        if (node is not JsonValue val)
-        {
-            return string.Empty;
-        }
-        if (val.TryGetValue(out string? s))
-        {
-            return s.Trim();
-        }
-        return val.GetValueKind() == JsonValueKind.Number ? val.ToString() : string.Empty;
-    }
+        => WsJsonHelpers.ReadString(node)?.Trim() ?? string.Empty;
 
     private static long ReadLong(JsonNode? node)
-    {
-        if (node is not JsonValue val)
-        {
-            return 0;
-        }
-        if (val.TryGetValue(out long l))
-        {
-            return l;
-        }
-        if (val.TryGetValue(out string? s) && long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed))
-        {
-            return parsed;
-        }
-        return 0;
-    }
+        => WsJsonHelpers.ReadLong(node) ?? 0;
 }

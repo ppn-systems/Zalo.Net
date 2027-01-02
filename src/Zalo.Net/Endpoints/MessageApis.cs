@@ -22,13 +22,7 @@ namespace Zalo.Net.Endpoints;
 public static class MessageApis
 {
     private static string GetHost(ZaloSession session, string serviceKey, string defaultHost)
-    {
-        if (session.ServiceMap.TryGetValue(serviceKey, out string[]? hosts) && hosts.Length > 0)
-        {
-            return hosts[0].StartsWith("http", StringComparison.OrdinalIgnoreCase) ? hosts[0] : $"https://{hosts[0]}";
-        }
-        return defaultHost;
-    }
+        => EndpointSupport.GetHost(session, serviceKey, defaultHost);
 
     private static string GetChatHost(ZaloSession session) => GetHost(session, "chat", ZaloConstants.Hosts.Chat);
 
@@ -68,7 +62,7 @@ public static class MessageApis
             {
                 ["message"] = text,
                 ["clientId"] = now,
-                ["grid"] = UndoApis.CleanGroupId(threadId),
+                ["grid"] = EndpointSupport.CleanGroupId(threadId),
                 ["imei"] = session.Material.Imei,
                 ["visibility"] = 0,
                 ["ttl"] = 0
@@ -226,7 +220,7 @@ public static class MessageApis
 
         if (isGroup)
         {
-            payload["grid"] = UndoApis.CleanGroupId(threadId);
+            payload["grid"] = EndpointSupport.CleanGroupId(threadId);
             payload["visibility"] = 0;
             payload["language"] = session.Material.Language;
             payload["qmsgAttach"] = /*lang=json,strict*/ "{\"msgBubbleLayoutType\":1}";
@@ -316,7 +310,7 @@ public static class MessageApis
 
         if (isGroup)
         {
-            payload["grid"] = UndoApis.CleanGroupId(threadId);
+            payload["grid"] = EndpointSupport.CleanGroupId(threadId);
             payload["visibility"] = 0;
             payload["imei"] = session.Material.Imei;
         }
@@ -690,7 +684,7 @@ public static class MessageApis
             string path = $"/api/message/parselink?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
             using HttpResponseMessage resp = await http.RequestWithFailoverAsync("file", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
             JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-            JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+            JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
             JsonNode? d = root?["data"]?["data"] ?? root?["data"] ?? root;
 
             string? t = d?["title"]?.GetValue<string>()?.Trim();
@@ -771,7 +765,7 @@ public static class MessageApis
 
         if (isGroup)
         {
-            payload["grid"] = UndoApis.CleanGroupId(threadId);
+            payload["grid"] = EndpointSupport.CleanGroupId(threadId);
         }
         else
         {
@@ -792,7 +786,7 @@ public static class MessageApis
             ct: ct).ConfigureAwait(false);
 
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
         int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
         if (errorCode != 0)
         {
@@ -853,7 +847,7 @@ public static class MessageApis
         }
 
         bool isGroup = threadType == ZaloThreadType.Group;
-        string clean = UndoApis.CleanGroupId(threadId);
+        string clean = EndpointSupport.CleanGroupId(threadId);
         string serviceKey = isGroup ? "group" : "chat";
         string primaryHost = isGroup ? GetGroupHost(session) : GetChatHost(session);
 
@@ -903,7 +897,7 @@ public static class MessageApis
         }
 
         bool isGroup = threadType == ZaloThreadType.Group;
-        string clean = UndoApis.CleanGroupId(threadId);
+        string clean = EndpointSupport.CleanGroupId(threadId);
         string serviceKey = isGroup ? "group" : "chat";
         string primaryHost = isGroup ? GetGroupHost(session) : GetChatHost(session);
 
@@ -973,7 +967,7 @@ public static class MessageApis
                     continue;
                 }
                 bool isGrp = id.StartsWith("group_", StringComparison.OrdinalIgnoreCase) || (id.Length > 1 && (id[0] == 'g' || id[0] == 'G') && char.IsDigit(id[1]));
-                string clean = UndoApis.CleanGroupId(id);
+                string clean = EndpointSupport.CleanGroupId(id);
                 map[isGrp ? $"{clean}_1" : $"{clean}_0"] = "1";
             }
         }
@@ -993,7 +987,7 @@ public static class MessageApis
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("conversation", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
         return ParseHistoryMessages(root, session.Uid, defaultThreadId: null, defaultIsGroup: false);
     }
 
@@ -1007,7 +1001,7 @@ public static class MessageApis
         ArgumentNullException.ThrowIfNull(session);
         ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
 
-        string cleanGrid = UndoApis.CleanGroupId(groupId);
+        string cleanGrid = EndpointSupport.CleanGroupId(groupId);
         JsonObject body = new()
         {
             ["grid"] = cleanGrid,
@@ -1023,7 +1017,7 @@ public static class MessageApis
         {
             using HttpResponseMessage resp = await http.RequestWithFailoverAsync("group", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
             JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-            JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+            JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
             IReadOnlyList<ZaloHistoryMessage> parsed = ParseHistoryMessages(root, session.Uid, defaultThreadId: cleanGrid, defaultIsGroup: true);
             if (parsed.Count > 0)
             {
@@ -1054,7 +1048,7 @@ public static class MessageApis
         ArgumentNullException.ThrowIfNull(session);
         ArgumentException.ThrowIfNullOrWhiteSpace(convId);
 
-        string cleanId = UndoApis.CleanGroupId(convId);
+        string cleanId = EndpointSupport.CleanGroupId(convId);
         JsonObject body = new()
         {
             ["groupId"] = cleanId,
@@ -1075,7 +1069,7 @@ public static class MessageApis
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("cloud_msg", primaryHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
         return ParseHistoryMessages(root, session.Uid, defaultThreadId: cleanId, defaultIsGroup: true);
     }
 

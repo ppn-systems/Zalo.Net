@@ -2,7 +2,6 @@
 // Licensed under the Apache License, Version 2.0.
 
 using System;
-using System.Collections.Generic;
 using System.Net.Http;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -33,12 +32,8 @@ public static class UndoApis
 
         bool isGroup = type == ZaloThreadType.Group;
         string serviceKey = isGroup ? "group" : "chat";
-        string endpointHost = isGroup
-            ? (session.ServiceMap.TryGetValue("group", out string[]? gHosts) && gHosts.Length > 0 ? gHosts[0] : ZaloConstants.Hosts.Group)
-            : (session.ServiceMap.TryGetValue("chat", out string[]? cHosts) && cHosts.Length > 0 ? cHosts[0] : ZaloConstants.Hosts.Chat);
-
-        string path = isGroup ? "/api/group/undomsg" : "/api/message/undo";
-        string pathAndQuery = $"{path}?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        string endpointHost = EndpointSupport.GetHost(session, serviceKey, isGroup ? ZaloConstants.Hosts.Group : ZaloConstants.Hosts.Chat);
+        string pathAndQuery = EndpointSupport.MakePathAndQuery(isGroup ? "/api/group/undomsg" : "/api/message/undo");
 
         JsonObject payload = new()
         {
@@ -69,7 +64,7 @@ public static class UndoApis
             endpointHost,
             pathAndQuery,
             HttpMethod.Post,
-            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            () => EndpointSupport.CreateParamsForm(encryptedParams),
             ct: ct).ConfigureAwait(false);
 
         if (!resp.IsSuccessStatusCode)
@@ -81,7 +76,7 @@ public static class UndoApis
         }
 
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
         int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? -1;
         if (errorCode != 0)
         {
@@ -110,9 +105,7 @@ public static class UndoApis
 
         bool isGroup = type == ZaloThreadType.Group;
         string serviceKey = isGroup ? "group" : "chat";
-        string primaryHost = isGroup
-            ? (session.ServiceMap.TryGetValue("group", out string[]? gHosts) && gHosts.Length > 0 ? gHosts[0] : ZaloConstants.Hosts.Group)
-            : (session.ServiceMap.TryGetValue("chat", out string[]? cHosts) && cHosts.Length > 0 ? cHosts[0] : ZaloConstants.Hosts.Chat);
+        string primaryHost = EndpointSupport.GetHost(session, serviceKey, isGroup ? ZaloConstants.Hosts.Group : ZaloConstants.Hosts.Chat);
 
         long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         string effectiveCliId = string.IsNullOrWhiteSpace(cliMsgId) ? now.ToString(System.Globalization.CultureInfo.InvariantCulture) : cliMsgId;
@@ -148,20 +141,18 @@ public static class UndoApis
         }
 
         string encryptedParams = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        string path = isGroup
-            ? $"/api/group/deletemsg?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}"
-            : $"/api/message/delete?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        string path = EndpointSupport.MakePathAndQuery(isGroup ? "/api/group/deletemsg" : "/api/message/delete");
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
             serviceKey,
             primaryHost,
             path,
             HttpMethod.Post,
-            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", encryptedParams)]),
+            () => EndpointSupport.CreateParamsForm(encryptedParams),
             ct: ct).ConfigureAwait(false);
 
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
         int errorCode = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
         if (errorCode != 0)
         {
@@ -174,15 +165,6 @@ public static class UndoApis
     public static string CleanGroupId(string threadId)
     {
         ArgumentNullException.ThrowIfNull(threadId);
-        string s = threadId.Trim();
-        if (s.StartsWith("group_", StringComparison.OrdinalIgnoreCase))
-        {
-            s = s[6..];
-        }
-        else if (s.Length > 1 && (s[0] == 'g' || s[0] == 'G') && char.IsDigit(s[1]))
-        {
-            s = s[1..];
-        }
-        return s;
+        return EndpointSupport.CleanGroupId(threadId);
     }
 }

@@ -2,14 +2,12 @@
 // Licensed under the Apache License, Version 2.0.
 
 using System;
-using System.Collections.Generic;
 using System.Net.Http;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using Zalo.Net.Auth;
 using Zalo.Net.Contracts;
-using Zalo.Net.Contracts.Exceptions;
 using Zalo.Net.Cryptography;
 
 namespace Zalo.Net.Endpoints;
@@ -30,7 +28,7 @@ internal static class SyncApis
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(session);
 
-        string fileHost = session.GetServiceUrl("file") ?? ZaloConstants.Hosts.File;
+        string fileHost = EndpointSupport.GetHost(session, "file", ZaloConstants.Hosts.File);
         JsonObject payload = new()
         {
             ["pc_name"] = string.IsNullOrWhiteSpace(deviceName) ? "Web" : deviceName.Trim(),
@@ -43,35 +41,29 @@ internal static class SyncApis
         };
 
         string enc = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        string getPath = $"/api/message/pull_mobile_msg?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={Uri.EscapeDataString(enc)}";
+        string getPath = $"{EndpointSupport.MakePathAndQuery("/api/message/pull_mobile_msg")}&params={Uri.EscapeDataString(enc)}";
 
         using HttpResponseMessage getResp = await http.RequestWithFailoverAsync("file", fileHost, getPath, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? getJson = await ZaloHttpClient.ReadJsonAsync(getResp, ct).ConfigureAwait(false);
-        JsonNode? getRoot = StickerApis.UnwrapDecrypt(getJson, session.Material.SecretKey);
-        int getErr = getRoot?["error_code"]?.GetValue<int>() ?? getJson?["error_code"]?.GetValue<int>() ?? -1;
+        JsonNode? getRoot = EndpointSupport.UnwrapDecrypt(getJson, session.Material.SecretKey);
+        int getErr = EndpointSupport.ReadInt(getRoot?["error_code"], EndpointSupport.ReadInt(getJson?["error_code"], -1));
         if (getErr == 0)
         {
             return (getRoot ?? getJson)?.ToJsonString() ?? "{}";
         }
 
-        string postPath = $"/api/message/pull_mobile_msg?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        string postPath = EndpointSupport.MakePathAndQuery("/api/message/pull_mobile_msg");
         using HttpResponseMessage postResp = await http.RequestWithFailoverAsync(
             "file",
             fileHost,
             postPath,
             HttpMethod.Post,
-            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", enc)]),
+            () => EndpointSupport.CreateParamsForm(enc),
             ct: ct).ConfigureAwait(false);
 
         JsonNode? postJson = await ZaloHttpClient.ReadJsonAsync(postResp, ct).ConfigureAwait(false);
-        JsonNode? postRoot = StickerApis.UnwrapDecrypt(postJson, session.Material.SecretKey);
-        int postErr = postRoot?["error_code"]?.GetValue<int>() ?? postJson?["error_code"]?.GetValue<int>() ?? 0;
-        if (postErr != 0)
-        {
-            throw new ZaloApiException(
-                postRoot?["error_message"]?.GetValue<string>() ?? postJson?["error_message"]?.GetValue<string>() ?? $"RequestMessageSync failed ({postErr})",
-                postErr);
-        }
+        JsonNode? postRoot = EndpointSupport.UnwrapDecrypt(postJson, session.Material.SecretKey);
+        EndpointSupport.EnsureSuccess(postRoot, postJson, "RequestMessageSync");
 
         return (postRoot ?? postJson)?.ToJsonString() ?? "{}";
     }
@@ -86,7 +78,7 @@ internal static class SyncApis
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(session);
 
-        string fileHost = session.GetServiceUrl("file") ?? ZaloConstants.Hosts.File;
+        string fileHost = EndpointSupport.GetHost(session, "file", ZaloConstants.Hosts.File);
         JsonObject payload = new()
         {
             ["pc_name"] = string.IsNullOrWhiteSpace(deviceName) ? "Web" : deviceName.Trim(),
@@ -94,17 +86,12 @@ internal static class SyncApis
             ["imei"] = session.Material.Imei,
         };
 
-        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
-        string path = $"/api/message/cancel_pull_mobile_msg?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+        string path = EndpointSupport.MakeEncryptedGetPath("/api/message/cancel_pull_mobile_msg", session.Material.SecretKey, payload.ToJsonString());
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("file", fileHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
-        int err = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
-        if (err != 0)
-        {
-            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"CancelMessageSync failed ({err})", err);
-        }
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
+        EndpointSupport.EnsureSuccess(root, json, "CancelMessageSync");
     }
 
     public static async Task DeleteMobileSyncSnapshotAsync(
@@ -116,24 +103,19 @@ internal static class SyncApis
         ArgumentNullException.ThrowIfNull(http);
         ArgumentNullException.ThrowIfNull(session);
 
-        string fileHost = session.GetServiceUrl("file") ?? ZaloConstants.Hosts.File;
+        string fileHost = EndpointSupport.GetHost(session, "file", ZaloConstants.Hosts.File);
         JsonObject payload = new()
         {
             ["public_key"] = publicKey ?? "",
             ["imei"] = session.Material.Imei,
         };
 
-        string enc = Uri.EscapeDataString(ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString()));
-        string path = $"/api/message/delete_snapshot_mobile_msg?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}&params={enc}";
+        string path = EndpointSupport.MakeEncryptedGetPath("/api/message/delete_snapshot_mobile_msg", session.Material.SecretKey, payload.ToJsonString());
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync("file", fileHost, path, HttpMethod.Get, ct: ct).ConfigureAwait(false);
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
-        int err = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
-        if (err != 0)
-        {
-            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"DeleteMessageSyncSnapshot failed ({err})", err);
-        }
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
+        EndpointSupport.EnsureSuccess(root, json, "DeleteMessageSyncSnapshot");
     }
 
     public static async Task ConfirmMessageSyncAsync(
@@ -147,7 +129,7 @@ internal static class SyncApis
         ArgumentNullException.ThrowIfNull(session);
         ArgumentException.ThrowIfNullOrWhiteSpace(syncId);
 
-        string authHost = session.GetServiceUrl("auth") ?? ZaloConstants.Hosts.AuthLogin;
+        string authHost = EndpointSupport.GetHost(session, "auth", ZaloConstants.Hosts.AuthLogin);
         JsonObject payload = new()
         {
             ["syncId"] = syncId.Trim(),
@@ -156,22 +138,18 @@ internal static class SyncApis
         };
 
         string enc = ZaloCipher.EncodeAes(session.Material.SecretKey, payload.ToJsonString());
-        string path = $"/api/syncmsg/confirm?zpw_ver={ZaloConstants.Protocol.ApiVersion}&zpw_type={ZaloConstants.Protocol.ApiType}";
+        string path = EndpointSupport.MakePathAndQuery("/api/syncmsg/confirm");
 
         using HttpResponseMessage resp = await http.RequestWithFailoverAsync(
             "auth",
             authHost,
             path,
             HttpMethod.Post,
-            () => new FormUrlEncodedContent([new KeyValuePair<string, string>("params", enc)]),
+            () => EndpointSupport.CreateParamsForm(enc),
             ct: ct).ConfigureAwait(false);
 
         JsonNode? json = await ZaloHttpClient.ReadJsonAsync(resp, ct).ConfigureAwait(false);
-        JsonNode? root = StickerApis.UnwrapDecrypt(json, session.Material.SecretKey);
-        int err = root?["error_code"]?.GetValue<int>() ?? json?["error_code"]?.GetValue<int>() ?? 0;
-        if (err != 0)
-        {
-            throw new ZaloApiException(root?["error_message"]?.GetValue<string>() ?? $"ConfirmMessageSync failed ({err})", err);
-        }
+        JsonNode? root = EndpointSupport.UnwrapDecrypt(json, session.Material.SecretKey);
+        EndpointSupport.EnsureSuccess(root, json, "ConfirmMessageSync");
     }
 }

@@ -3,7 +3,6 @@
 
 using System;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Zalo.Net.Contracts;
@@ -519,38 +518,10 @@ internal static class RealtimeEventParser
     }
 
     private static string? ReadStr(JsonNode? node)
-    {
-        if (node is null)
-        {
-            return null;
-        }
-        if (node is JsonValue val)
-        {
-            return ReadText(val);
-        }
-        return null;
-    }
+        => WsJsonHelpers.ReadString(node);
 
     private static long? ReadLong(JsonNode? node)
-    {
-        if (node is not JsonValue val)
-        {
-            return null;
-        }
-        if (val.TryGetValue(out long l))
-        {
-            return l;
-        }
-        if (val.TryGetValue(out int i))
-        {
-            return i;
-        }
-        if (val.TryGetValue(out string? s) && long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed))
-        {
-            return parsed;
-        }
-        return null;
-    }
+        => WsJsonHelpers.ReadLong(node);
 
     private static string? ReadText(JsonValue value)
     {
